@@ -1,5 +1,6 @@
-// Command notmuch-mcp is an MCP server that sends email over SMTP, in two
-// steps: prepare a complete preview, then send it after the user approves.
+// Command notmuch-mcp is an MCP server that searches and reads email in a
+// notmuch index, and sends email over SMTP in two steps: prepare a complete
+// preview, then send it after the user approves.
 package main
 
 import (
@@ -58,6 +59,9 @@ func serve() error {
 
 	log := slog.New(slog.NewJSONHandler(os.Stderr, nil))
 	app := server.New(cfg, version, log)
+	if err := app.CheckIndex(ctx); err != nil {
+		return err
+	}
 	go app.Sweep(ctx)
 	srv := &http.Server{
 		Addr:              cfg.ListenAddress(),
@@ -69,7 +73,7 @@ func serve() error {
 	}
 	failed := make(chan error, 1)
 	go func() { failed <- srv.ListenAndServe() }()
-	log.Info("listening", "address", cfg.ListenAddress(), "version", version)
+	log.Info("listening", "address", cfg.ListenAddress(), "version", version, "read", cfg.Read, "send", cfg.Send)
 	select {
 	case err := <-failed:
 		return err

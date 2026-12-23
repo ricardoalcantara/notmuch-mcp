@@ -9,6 +9,8 @@ import (
 	"net"
 	"net/mail"
 	"os"
+	"os/exec"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -18,8 +20,27 @@ import (
 
 const minTokenLength = 32
 
+// Reading and sending are independent. Setting any variable of a group turns it
+// on, and then the group must be complete: half a configuration is an error,
+// never a tool that is silently missing.
+var (
+	sendVariables = []string{"SMTP_HOST", "SMTP_PORT", "SMTP_TLS", "SMTP_CA_FILE", "SMTP_TLS_SKIP_HOSTNAME_CHECK",
+		"SMTP_USERNAME_FILE", "SMTP_PASSWORD_FILE", "SMTP_TIMEOUT_SECONDS", "MAIL_FROM", "MAIL_FROM_NAME",
+		"MAX_MESSAGE_BYTES", "MAX_RECIPIENTS", "MAX_SENDS_PER_HOUR", "MAX_PENDING_DRAFTS"}
+	readVariables = []string{"NOTMUCH_CONFIG", "NOTMUCH_TIMEOUT_SECONDS", "NOTMUCH_MAX_PROCESSES", "MAX_TEXT_CHARS"}
+)
+
 // Config is a validated configuration.
 type Config struct {
+	Read bool // offer the tools that search and read; the notmuch settings are valid
+	Send bool // offer the tools that send; the SMTP settings are valid
+
+	NotmuchBin          string // absolute path
+	NotmuchConfig       string // absolute path
+	NotmuchTimeout      time.Duration
+	NotmuchMaxProcesses int
+	MaxTextChars        int
+
 	SMTPHost          string
 	SMTPPort          int
 	ImplicitTLS       bool           // TLS from the first byte; STARTTLS otherwise
@@ -130,57 +151,21 @@ func (l *loader) listen() (string, int) {
 	return addr, l.number("LISTEN_PORT", 8080, 1, 65535)
 }
 
+// firstSet returns the first of the variables that has a value.
+func (l *loader) firstSet(names []string) string {
+	for _, name := range names {
+		if l.getenv(name) != "" {
+			return name
+		}
+	}
+	return ""
+}
+
 // Load reads and validates the configuration. It reports every problem at once.
 func Load(getenv func(string) string) (*Config, error) {
 	l := &loader{getenv: getenv}
-	c := &Config{
-		SMTPHost:          getenv("SMTP_HOST"),
-		SMTPPort:          l.number("SMTP_PORT", 0, 1, 65535),
-		SkipHostnameCheck: l.boolean("SMTP_TLS_SKIP_HOSTNAME_CHECK"),
-		Username:          l.secret("SMTP_USERNAME_FILE"),
-		Password:          l.secret("SMTP_PASSWORD_FILE"),
-		SMTPTimeout:       time.Duration(l.number("SMTP_TIMEOUT_SECONDS", 60, 1, 600)) * time.Second,
-		From:              mail.Address{Name: getenv("MAIL_FROM_NAME"), Address: getenv("MAIL_FROM")},
-		Token:             l.secret("AUTH_TOKEN_FILE"),
-		MaxMessageBytes:   l.number("MAX_MESSAGE_BYTES", 10<<20, 1024, 100<<20),
-		MaxRecipients:     l.number("MAX_RECIPIENTS", 20, 1, 1000),
-		MaxSendsPerHour:   l.number("MAX_SENDS_PER_HOUR", 20, 1, 10000),
-		MaxPendingDrafts:  l.number("MAX_PENDING_DRAFTS", 50, 1, 10000),
-	}
+	c := &Config{Token: l.secret("AUTH_TOKEN_FILE")}
 	c.ListenAddr, c.ListenPort = l.listen()
-
-	if c.SMTPHost == "" {
-		l.fail("SMTP_HOST is required")
-	}
-	switch getenv("SMTP_TLS") {
-	case "tls":
-		c.ImplicitTLS = true
-	case "starttls":
-	default:
-		l.fail("SMTP_TLS must be tls or starttls; unencrypted SMTP is not supported")
-	}
-	if path := getenv("SMTP_CA_FILE"); path != "" {
-		c.RootCAs = x509.NewCertPool()
-		if data, err := os.ReadFile(path); err != nil {
-			l.fail("SMTP_CA_FILE: %w", err)
-		} else if !c.RootCAs.AppendCertsFromPEM(data) {
-			l.fail("SMTP_CA_FILE has no valid PEM certificate")
-		}
-	} else if c.SkipHostnameCheck {
-		// Any certificate issued to anyone by a public authority would pass.
-		l.fail("SMTP_TLS_SKIP_HOSTNAME_CHECK requires SMTP_CA_FILE")
-	}
-	if (getenv("SMTP_USERNAME_FILE") == "") != (getenv("SMTP_PASSWORD_FILE") == "") {
-		l.fail("SMTP_USERNAME_FILE and SMTP_PASSWORD_FILE must be set together")
-	}
-	if err := message.ValidateAddress(c.From.Address); err != nil {
-		l.fail("MAIL_FROM %w", err)
-	}
-	if err := message.ValidateHeaderText(c.From.Name); err != nil {
-		l.fail("MAIL_FROM_NAME %w", err)
-	} else if len(c.From.Name) > 100 {
-		l.fail("MAIL_FROM_NAME is too long")
-	}
 	if getenv("AUTH_TOKEN_FILE") == "" {
 		l.fail("AUTH_TOKEN_FILE is required; the server does not run without a token")
 	} else if c.Token != "" && (len(c.Token) < minTokenLength || strings.ContainsAny(c.Token, " \t")) {
@@ -191,8 +176,90 @@ func Load(getenv func(string) string) (*Config, error) {
 			c.AllowedHosts = append(c.AllowedHosts, h)
 		}
 	}
+
+	if name := l.firstSet(readVariables); name != "" {
+		c.Read = true
+		l.read(c, name)
+	}
+	if name := l.firstSet(sendVariables); name != "" {
+		c.Send = true
+		l.send(c, name)
+	}
+	if !c.Read && !c.Send {
+		l.fail("there is nothing to do: set NOTMUCH_CONFIG to read email, SMTP_HOST and the other SMTP variables to send it, or both")
+	}
 	if err := errors.Join(l.errs...); err != nil {
 		return nil, err
 	}
 	return c, nil
+}
+
+func (l *loader) read(c *Config, because string) {
+	c.NotmuchTimeout = time.Duration(l.number("NOTMUCH_TIMEOUT_SECONDS", 20, 1, 600)) * time.Second
+	c.NotmuchMaxProcesses = l.number("NOTMUCH_MAX_PROCESSES", 4, 1, 100)
+	c.MaxTextChars = l.number("MAX_TEXT_CHARS", 40000, 1000, 10_000_000)
+	var err error
+	if path := l.getenv("NOTMUCH_CONFIG"); path == "" {
+		l.fail("NOTMUCH_CONFIG is required, because %s is set", because)
+	} else if f, err := os.Open(path); err != nil {
+		l.fail("NOTMUCH_CONFIG: %w", err)
+	} else {
+		if info, err := f.Stat(); err != nil || !info.Mode().IsRegular() {
+			l.fail("NOTMUCH_CONFIG must be a file")
+		}
+		f.Close()
+		if c.NotmuchConfig, err = filepath.Abs(path); err != nil {
+			l.fail("NOTMUCH_CONFIG: %w", err)
+		}
+	}
+	if c.NotmuchBin, err = exec.LookPath("notmuch"); err != nil {
+		l.fail("reading email needs the notmuch program: %w", err)
+	}
+}
+
+func (l *loader) send(c *Config, because string) {
+	c.SMTPHost = l.getenv("SMTP_HOST")
+	c.SMTPPort = l.number("SMTP_PORT", 0, 1, 65535)
+	c.SkipHostnameCheck = l.boolean("SMTP_TLS_SKIP_HOSTNAME_CHECK")
+	c.Username = l.secret("SMTP_USERNAME_FILE")
+	c.Password = l.secret("SMTP_PASSWORD_FILE")
+	c.SMTPTimeout = time.Duration(l.number("SMTP_TIMEOUT_SECONDS", 60, 1, 600)) * time.Second
+	c.From = mail.Address{Name: l.getenv("MAIL_FROM_NAME"), Address: l.getenv("MAIL_FROM")}
+	c.MaxMessageBytes = l.number("MAX_MESSAGE_BYTES", 10<<20, 1024, 100<<20)
+	c.MaxRecipients = l.number("MAX_RECIPIENTS", 20, 1, 1000)
+	c.MaxSendsPerHour = l.number("MAX_SENDS_PER_HOUR", 20, 1, 10000)
+	c.MaxPendingDrafts = l.number("MAX_PENDING_DRAFTS", 50, 1, 10000)
+
+	if c.SMTPHost == "" {
+		l.fail("SMTP_HOST is required, because %s is set", because)
+	}
+	switch l.getenv("SMTP_TLS") {
+	case "tls":
+		c.ImplicitTLS = true
+	case "starttls":
+	default:
+		l.fail("SMTP_TLS must be tls or starttls; unencrypted SMTP is not supported")
+	}
+	if path := l.getenv("SMTP_CA_FILE"); path != "" {
+		c.RootCAs = x509.NewCertPool()
+		if data, err := os.ReadFile(path); err != nil {
+			l.fail("SMTP_CA_FILE: %w", err)
+		} else if !c.RootCAs.AppendCertsFromPEM(data) {
+			l.fail("SMTP_CA_FILE has no valid PEM certificate")
+		}
+	} else if c.SkipHostnameCheck {
+		// Any certificate issued to anyone by a public authority would pass.
+		l.fail("SMTP_TLS_SKIP_HOSTNAME_CHECK requires SMTP_CA_FILE")
+	}
+	if (l.getenv("SMTP_USERNAME_FILE") == "") != (l.getenv("SMTP_PASSWORD_FILE") == "") {
+		l.fail("SMTP_USERNAME_FILE and SMTP_PASSWORD_FILE must be set together")
+	}
+	if err := message.ValidateAddress(c.From.Address); err != nil {
+		l.fail("MAIL_FROM %w", err)
+	}
+	if err := message.ValidateHeaderText(c.From.Name); err != nil {
+		l.fail("MAIL_FROM_NAME %w", err)
+	} else if len(c.From.Name) > 100 {
+		l.fail("MAIL_FROM_NAME is too long")
+	}
 }

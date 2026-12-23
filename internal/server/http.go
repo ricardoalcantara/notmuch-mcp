@@ -20,8 +20,9 @@ func (s *Server) Handler() http.Handler {
 		// survive a client that reconnects between preparing and sending.
 		Stateless:    true,
 		JSONResponse: true,
-		// The body is base64 inside JSON: about the size of the encoded
-		// message, plus the escaping of the text.
+		// An email to send is base64 inside JSON: about the size of the
+		// encoded message, plus the escaping of the text. MaxMessageBytes is
+		// zero when the server only reads.
 		MaxRequestBodyBytes: 2*int64(s.cfg.MaxMessageBytes) + 1<<20,
 		// The default check only accepts localhost on a loopback connection,
 		// so a list of allowed hosts replaces it.

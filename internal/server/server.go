@@ -1,4 +1,4 @@
-// Package server exposes the two MCP tools over Streamable HTTP, behind a
+// Package server exposes the MCP tools over Streamable HTTP, behind a
 // bearer token.
 package server
 
@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"log/slog"
+	"strings"
 	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -13,6 +14,7 @@ import (
 	"github.com/ricardoalcantara/notmuch-mcp/internal/config"
 	"github.com/ricardoalcantara/notmuch-mcp/internal/draft"
 	"github.com/ricardoalcantara/notmuch-mcp/internal/message"
+	"github.com/ricardoalcantara/notmuch-mcp/internal/nm"
 	"github.com/ricardoalcantara/notmuch-mcp/internal/smtpclient"
 )
 
@@ -24,7 +26,7 @@ const (
 	pendingFullMessages = 5
 )
 
-const instructions = "Sends email in two steps. Call prepare_email, show the user the complete preview it returns, and wait for an answer. " +
+const sendInstructions = "Sends email in two steps. Call prepare_email, show the user the complete preview it returns, and wait for an answer. " +
 	"Call send_email only after the user explicitly approved that preview. Any change needs a new prepare_email and a new approval."
 
 const prepareDescription = "Validate an email and return a complete preview with an id. Nothing is sent. " +
@@ -78,11 +80,18 @@ type Server struct {
 	drafts  *draft.Store
 	builder message.Builder
 	smtp    *smtpclient.Client
+	index   *nm.Client
 }
 
 // New returns a server that logs events, but never content or secrets, to log.
 func New(cfg *config.Config, version string, log *slog.Logger) *Server {
 	s := &Server{cfg: cfg, version: version, log: log, now: time.Now}
+	if cfg.Read {
+		s.index = nm.NewClient(nm.NewCLI(cfg.NotmuchBin, cfg.NotmuchConfig, cfg.NotmuchMaxProcesses))
+	}
+	if !cfg.Send {
+		return s
+	}
 	now := func() time.Time { return s.now() }
 	s.drafts = draft.New(draft.Options{
 		TTL:             draftTTL,
@@ -107,6 +116,9 @@ func New(cfg *config.Config, version string, log *slog.Logger) *Server {
 
 // Sweep drops expired drafts every minute until ctx ends.
 func (s *Server) Sweep(ctx context.Context) {
+	if !s.cfg.Send {
+		return
+	}
 	for {
 		select {
 		case <-ctx.Done():
@@ -118,8 +130,25 @@ func (s *Server) Sweep(ctx context.Context) {
 }
 
 func (s *Server) mcpServer() *mcp.Server {
-	ms := mcp.NewServer(&mcp.Implementation{Name: "notmuch-mcp", Title: "Send email over SMTP", Version: s.version},
-		&mcp.ServerOptions{Instructions: instructions})
+	var instructions []string
+	if s.cfg.Read {
+		instructions = append(instructions, readInstructions)
+	}
+	if s.cfg.Send {
+		instructions = append(instructions, sendInstructions)
+	}
+	ms := mcp.NewServer(&mcp.Implementation{Name: "notmuch-mcp", Title: "Search, read and send email", Version: s.version},
+		&mcp.ServerOptions{Instructions: strings.Join(instructions, "\n\n")})
+	if s.cfg.Read {
+		s.addReadTools(ms)
+	}
+	if s.cfg.Send {
+		s.addSendTools(ms)
+	}
+	return ms
+}
+
+func (s *Server) addSendTools(ms *mcp.Server) {
 	yes, no := true, false
 	mcp.AddTool(ms, &mcp.Tool{
 		Name:        "prepare_email",
@@ -133,7 +162,6 @@ func (s *Server) mcpServer() *mcp.Server {
 		Description: sendDescription,
 		Annotations: &mcp.ToolAnnotations{DestructiveHint: &yes, OpenWorldHint: &yes},
 	}, s.send)
-	return ms
 }
 
 func (s *Server) prepare(_ context.Context, _ *mcp.CallToolRequest, in prepareInput) (*mcp.CallToolResult, prepareOutput, error) {

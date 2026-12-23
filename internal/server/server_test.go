@@ -62,6 +62,7 @@ func start(t *testing.T, opts smtptest.Options, change func(*config.Config)) *fi
 	now := time.Now()
 	f.now = &now
 	cfg := &config.Config{
+		Send:     true,
 		SMTPHost: "127.0.0.1", SMTPPort: f.smtp.Port, RootCAs: opts.Cert.Pool(),
 		Username: "user", Password: "password", SMTPTimeout: 5 * time.Second,
 		From: mail.Address{Address: "sender@example.com"}, Token: token,
@@ -321,7 +322,7 @@ func TestClientDisconnectsWhileSending(t *testing.T) {
 func TestCancelledCallStillSends(t *testing.T) {
 	cert := smtptest.Issued(t, nil)
 	smtp := smtptest.Start(t, smtptest.Options{Cert: cert})
-	srv := New(&config.Config{
+	srv := New(&config.Config{Send: true,
 		SMTPHost: "127.0.0.1", SMTPPort: smtp.Port, RootCAs: cert.Pool(), Username: "user", Password: "password",
 		SMTPTimeout: 5 * time.Second, From: mail.Address{Address: "sender@example.com"},
 		MaxMessageBytes: 1 << 20, MaxRecipients: 1, MaxSendsPerHour: 1, MaxPendingDrafts: 1,

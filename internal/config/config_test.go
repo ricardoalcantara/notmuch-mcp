@@ -1,8 +1,10 @@
 package config
 
 import (
+	"cmp"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -51,6 +53,9 @@ func TestDefaults(t *testing.T) {
 	}
 	if c.SMTPTimeout != 60*time.Second {
 		t.Errorf("timeout = %v", c.SMTPTimeout)
+	}
+	if c.Read || !c.Send {
+		t.Errorf("read = %v, send = %v", c.Read, c.Send)
 	}
 }
 
@@ -114,5 +119,92 @@ func TestAnonymousSMTPAndAllowedHosts(t *testing.T) {
 	}
 	if c.ListenAddress() != "[::]:8080" || c.HealthURL() != "http://[::1]:8080/health" {
 		t.Errorf("%s %s", c.ListenAddress(), c.HealthURL())
+	}
+}
+
+// fakeNotmuch makes PATH a directory that has only a program named notmuch.
+func fakeNotmuch(t *testing.T) string {
+	t.Helper()
+	name := "notmuch"
+	if runtime.GOOS == "windows" {
+		name += ".exe"
+	}
+	bin := write(t, name, "")
+	if err := os.Chmod(bin, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", filepath.Dir(bin))
+	return bin
+}
+
+func TestReadOnlyConfiguration(t *testing.T) {
+	bin := fakeNotmuch(t)
+	config := write(t, "notmuch-config", "[database]\n")
+	env := map[string]string{"AUTH_TOKEN_FILE": write(t, "token", goodToken), "NOTMUCH_CONFIG": config,
+		"SMTP_HOST": "", "MAIL_FROM": ""} // compose passes unset variables as empty ones
+	c, err := load(env)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !c.Read || c.Send || c.NotmuchBin != bin || c.NotmuchConfig != config {
+		t.Errorf("%+v", c)
+	}
+	if c.NotmuchTimeout != 20*time.Second || c.NotmuchMaxProcesses != 4 || c.MaxTextChars != 40000 {
+		t.Errorf("limits = %+v", c)
+	}
+
+	both := baseEnv(t)
+	both["NOTMUCH_CONFIG"] = config
+	if c, err := load(both); err != nil || !c.Read || !c.Send {
+		t.Errorf("both: %+v, %v", c, err)
+	}
+}
+
+func TestHalfConfigurationIsAnError(t *testing.T) {
+	fakeNotmuch(t)
+	token, config := write(t, "token", goodToken), write(t, "notmuch-config", "")
+	if _, err := load(map[string]string{"AUTH_TOKEN_FILE": token}); err == nil || !strings.Contains(err.Error(), "nothing to do") {
+		t.Errorf("neither: %v", err)
+	}
+	// Any variable of a group asks for the whole group, also next to a
+	// complete configuration of the other one.
+	values := map[string]string{"SMTP_CA_FILE": write(t, "ca", "x"), "SMTP_USERNAME_FILE": token, "SMTP_PASSWORD_FILE": token,
+		"SMTP_TLS": "tls", "SMTP_TLS_SKIP_HOSTNAME_CHECK": "false", "MAIL_FROM": "a@example.com", "MAIL_FROM_NAME": "A"}
+	for _, name := range sendVariables {
+		env := map[string]string{"AUTH_TOKEN_FILE": token, "NOTMUCH_CONFIG": config, name: cmp.Or(values[name], "2000")}
+		if _, err := load(env); err == nil || !strings.Contains(err.Error(), "SMTP_") {
+			t.Errorf("only %s to send: %v", name, err)
+		}
+	}
+	for _, name := range readVariables[1:] {
+		env := baseEnv(t)
+		env[name] = "2"
+		if _, err := load(env); err == nil || !strings.Contains(err.Error(), "NOTMUCH_CONFIG is required, because "+name) {
+			t.Errorf("only %s to read: %v", name, err)
+		}
+	}
+}
+
+func TestRejectsBadReading(t *testing.T) {
+	fakeNotmuch(t)
+	for name, tc := range map[string]struct{ variable, value, want string }{
+		"config missing":     {"NOTMUCH_CONFIG", filepath.Join(t.TempDir(), "nope"), "NOTMUCH_CONFIG"},
+		"config is a folder": {"NOTMUCH_CONFIG", t.TempDir(), "must be a file"},
+		"zero processes":     {"NOTMUCH_MAX_PROCESSES", "0", "NOTMUCH_MAX_PROCESSES"},
+		"zero timeout":       {"NOTMUCH_TIMEOUT_SECONDS", "0", "NOTMUCH_TIMEOUT_SECONDS"},
+		"tiny text":          {"MAX_TEXT_CHARS", "10", "MAX_TEXT_CHARS"},
+	} {
+		env := baseEnv(t)
+		env["NOTMUCH_CONFIG"] = write(t, "notmuch-config", "")
+		env[tc.variable] = tc.value
+		if _, err := load(env); err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+	t.Setenv("PATH", t.TempDir())
+	env := baseEnv(t)
+	env["NOTMUCH_CONFIG"] = write(t, "notmuch-config", "")
+	if _, err := load(env); err == nil || !strings.Contains(err.Error(), "needs the notmuch program") {
+		t.Errorf("no notmuch: %v", err)
 	}
 }
