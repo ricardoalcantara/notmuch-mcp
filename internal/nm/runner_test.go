@@ -220,16 +220,18 @@ func TestRunnerKeepsLittleStderr(t *testing.T) {
 	}
 }
 
-func TestRunnerRetriesAfterAbort(t *testing.T) {
-	bin, dir := fakeBin(t, `c=$(cat $DIR/count 2>/dev/null || echo 0); echo $((c+1)) > $DIR/count
-printf partial; [ $c -ge "$1" ] || kill -ABRT $$; printf ' and whole'`)
-	c := NewCLI(bin, "", 1)
-	c.RetryDelay = time.Millisecond
-	if out, err := c.Run(context.Background(), []string{"1"}); err != nil || string(out) != "partial and whole" {
-		t.Errorf("one abort: %q, %v", out, err)
-	}
-	os.Remove(filepath.Join(dir, "count"))
-	if out, err := c.Run(context.Background(), []string{"9"}); !errors.Is(err, ErrBusy) || out != nil || calls(t, dir) != "2" {
-		t.Errorf("always aborting: %q, %v, %s calls", out, err, calls(t, dir))
+func TestRunnerRetriesAfterCrash(t *testing.T) {
+	for _, signal := range []string{"ABRT", "SEGV"} {
+		bin, dir := fakeBin(t, `c=$(cat $DIR/count 2>/dev/null || echo 0); echo $((c+1)) > $DIR/count
+printf partial; [ $c -ge "$1" ] || kill -`+signal+` $$; printf ' and whole'`)
+		c := NewCLI(bin, "", 1)
+		c.RetryDelay = time.Millisecond
+		if out, err := c.Run(context.Background(), []string{"1"}); err != nil || string(out) != "partial and whole" {
+			t.Errorf("%s, one crash: %q, %v", signal, out, err)
+		}
+		os.Remove(filepath.Join(dir, "count"))
+		if out, err := c.Run(context.Background(), []string{"9"}); !errors.Is(err, ErrBusy) || out != nil || calls(t, dir) != "2" {
+			t.Errorf("%s, always crashing: %q, %v, %s calls", signal, out, err, calls(t, dir))
+		}
 	}
 }

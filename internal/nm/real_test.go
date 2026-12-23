@@ -264,6 +264,7 @@ func TestRealBusyIndex(t *testing.T) {
 			}
 		}
 	}()
+	defer func() { close(stop); <-stopped }()
 	cli := NewCLI(s.Bin, s.Config, 4)
 	cli.RetryDelay = time.Millisecond
 	c := NewClient(cli)
@@ -281,8 +282,6 @@ func TestRealBusyIndex(t *testing.T) {
 			good++
 		}
 	}
-	close(stop)
-	<-stopped
 	t.Logf("%d good, %d busy", good, busy)
 	if good == 0 {
 		t.Error("no search succeeded")

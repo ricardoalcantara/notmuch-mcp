@@ -189,7 +189,7 @@ Any MCP client that supports Streamable HTTP and custom headers works. For examp
 
 - The content of attachments is not available. That includes an email forwarded as an attachment.
 - Tags that your notmuch configuration excludes from searches are hidden from `search_email` too, unless the search names them. Reading by id is not affected.
-- While another program writes the index, notmuch can fail. The server tries once more, and then answers that the index is busy.
+- While another program writes the index, a search can crash notmuch (seen in 0.39 and 0.40, the versions that this server is tested with). The server tries once more, and then answers that the index is busy.
 - If a conversation gets a new message while an agent goes through the pages of a search, it can be missing from the pages that are left. A new search finds it.
 - Dates in searches, such as `date:today`, use the time zone of the machine or container, which is UTC in the image.
 - Prepared emails and the hourly count live in memory. Restarting the server discards both, and it must run as a single process.

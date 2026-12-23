@@ -144,9 +144,11 @@ func (c *CLI) once(ctx context.Context, args []string) ([]byte, error) {
 	failure := &ExecError{Sub: args[0], Code: -1, Stderr: stderr.buf.String()}
 	var exit *exec.ExitError
 	if errors.As(err, &exit) {
-		// notmuch 0.39 aborts halfway through a search, without a word, when
-		// the index changes under it.
-		if status, ok := exit.Sys().(syscall.WaitStatus); ok && status.Signaled() && status.Signal() == syscall.SIGABRT {
+		// When the index changes under a search, notmuch crashes halfway
+		// through it, without a word: 0.39 aborts, and 0.40 has a segmentation
+		// fault.
+		if status, ok := exit.Sys().(syscall.WaitStatus); ok && status.Signaled() &&
+			(status.Signal() == syscall.SIGABRT || status.Signal() == syscall.SIGSEGV) {
 			return nil, ErrBusy
 		}
 		failure.Code = exit.ExitCode()
