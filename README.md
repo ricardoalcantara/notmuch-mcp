@@ -57,7 +57,7 @@ Everything is set by environment variables. Secrets are read from files, once, w
 | `AUTH_TOKEN_FILE` | required | Bearer token, at least 32 characters. The server does not start without it. |
 | `LISTEN_ADDR` | `127.0.0.1` | `0.0.0.0` in the container image. |
 | `LISTEN_PORT` | `8080` | |
-| `ALLOWED_HOSTS` | none | Comma-separated host names that clients use, besides localhost. Needed behind a reverse proxy on the same machine. |
+| `ALLOWED_HOSTS` | none | Comma-separated host names that clients use. When set, only these and localhost are accepted. When empty, connections over loopback accept only localhost, and other connections (such as those through a published container port) accept any host name, so the token is the only barrier. |
 | `MAX_MESSAGE_BYTES` | `10485760` | Size of the encoded message. Attachments grow by about 37% when encoded. |
 | `MAX_RECIPIENTS` | `20` | Per email, counting to, cc and bcc. |
 | `MAX_SENDS_PER_HOUR` | `20` | Attempts in any 60 minutes, whatever their result. |
@@ -89,7 +89,7 @@ cp .env.example .env
 docker compose up -d
 ```
 
-Edit `.env` first. `PUID` and `PGID` choose the user and group of the container, which must be able to read `./secrets`. The image has no shell, runs without root, and works with a read-only file system and no capabilities.
+Edit `.env` first. `PUID` and `PGID` choose the user and group of the container, which must be able to read `./secrets`. Images are published with each release; to build one from this repository, replace `image:` with `build: .` in `compose.yaml`. The image has no shell, runs without root, and works with a read-only file system and no capabilities.
 
 ### With the binary
 
