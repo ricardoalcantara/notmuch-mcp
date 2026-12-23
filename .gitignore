@@ -1,0 +1,7 @@
+/smtp-send-mcp
+/bin/
+/dist/
+.env
+/secrets/
+/compose.yaml
+*.pem

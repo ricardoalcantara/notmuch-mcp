@@ -1,0 +1,30 @@
+name: pr-build
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  test-and-build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Vet and format
+        run: |
+          go vet ./...
+          test -z "$(gofmt -l .)" || { gofmt -l .; exit 1; }
+      - name: Test
+        run: go test -race ./... -count=1 -timeout 180s
+      - name: Build archives
+        run: ./scripts/build-release.sh ci
+      - name: Build image
+        run: docker build -t smtp-send-mcp:ci .
+      - name: Test image
+        run: E2E_IMAGE=smtp-send-mcp:ci go test ./cmd/smtp-send-mcp -count=1 -timeout 180s

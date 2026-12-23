@@ -1,0 +1,29 @@
+# Copy to compose.yaml, and .env.example to .env.
+services:
+  smtp-send-mcp:
+    image: ghcr.io/ricardoalcantara/smtp-send-mcp:latest
+    # To build it from this repository instead of pulling it:
+    # build: .
+    restart: unless-stopped
+    user: "${PUID:-10001}:${PGID:-10001}"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    # Lets an email that is being sent finish.
+    stop_grace_period: 35s
+    ports:
+      - "127.0.0.1:8080:8080"
+    environment:
+      SMTP_HOST: ${SMTP_HOST:?}
+      SMTP_PORT: ${SMTP_PORT:?}
+      SMTP_TLS: ${SMTP_TLS:?}
+      MAIL_FROM: ${MAIL_FROM:?}
+      MAIL_FROM_NAME: ${MAIL_FROM_NAME:-}
+      ALLOWED_HOSTS: ${ALLOWED_HOSTS:-}
+      SMTP_USERNAME_FILE: /secrets/smtp_username
+      SMTP_PASSWORD_FILE: /secrets/smtp_password
+      AUTH_TOKEN_FILE: /secrets/auth_token
+      # For a server with its own certificate:
+      # SMTP_CA_FILE: /secrets/ca.pem
+    volumes:
+      - ./secrets:/secrets:ro
