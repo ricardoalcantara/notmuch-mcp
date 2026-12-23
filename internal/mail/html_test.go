@@ -35,13 +35,18 @@ func TestHTMLToText(t *testing.T) {
 	}
 }
 
+// Four times the HTML must take about four times as long, not sixteen.
 func TestHTMLToTextIsLinear(t *testing.T) {
-	start := time.Now()
-	for _, unit := range []string{"<div>", "<a href=https://example.com/>x", "<table><tr><td>", "<", "<!--", "&", "<p", "<pre>", "<li>", "<script>"} {
-		HTMLToText(strings.Repeat(unit, 5<<20/len(unit)))
+	measure := func(size int) time.Duration {
+		start := time.Now()
+		for _, unit := range []string{"<div>", "<a href=https://example.com/>x", "<table><tr><td>", "<", "<!--", "&", "<p", "<pre>", "<li>", "<script>"} {
+			HTMLToText(strings.Repeat(unit, size/len(unit)))
+		}
+		return time.Since(start)
 	}
-	if d := time.Since(start); d > 30*time.Second {
-		t.Errorf("took %v", d)
+	small, large := measure(256<<10), measure(1<<20)
+	if large > 10*small {
+		t.Errorf("%v, and %v for four times as much", small, large)
 	}
 }
 

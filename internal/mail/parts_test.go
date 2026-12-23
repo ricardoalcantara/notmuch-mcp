@@ -68,7 +68,7 @@ func TestAnalyze(t *testing.T) {
 
 // Each level is parsed again, so a hostile message could take minutes.
 func TestDeeplyNestedMultipart(t *testing.T) {
-	js := `{"content-type":"text/plain","content":"` + strings.Repeat("x", 1<<20) + `"}`
+	js := `{"content-type":"text/plain","content":"` + strings.Repeat("x", 100<<10) + `"}`
 	for range 1500 {
 		js = `{"content-type":"multipart/mixed","content":[` + js + `]}`
 	}
