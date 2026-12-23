@@ -10,10 +10,10 @@ import (
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
-	"github.com/ricardoalcantara/smtp-send-mcp/internal/config"
-	"github.com/ricardoalcantara/smtp-send-mcp/internal/draft"
-	"github.com/ricardoalcantara/smtp-send-mcp/internal/message"
-	"github.com/ricardoalcantara/smtp-send-mcp/internal/smtpclient"
+	"github.com/ricardoalcantara/notmuch-mcp/internal/config"
+	"github.com/ricardoalcantara/notmuch-mcp/internal/draft"
+	"github.com/ricardoalcantara/notmuch-mcp/internal/message"
+	"github.com/ricardoalcantara/notmuch-mcp/internal/smtpclient"
 )
 
 const (
@@ -118,7 +118,7 @@ func (s *Server) Sweep(ctx context.Context) {
 }
 
 func (s *Server) mcpServer() *mcp.Server {
-	ms := mcp.NewServer(&mcp.Implementation{Name: "smtp-send-mcp", Title: "Send email over SMTP", Version: s.version},
+	ms := mcp.NewServer(&mcp.Implementation{Name: "notmuch-mcp", Title: "Send email over SMTP", Version: s.version},
 		&mcp.ServerOptions{Instructions: instructions})
 	yes, no := true, false
 	mcp.AddTool(ms, &mcp.Tool{

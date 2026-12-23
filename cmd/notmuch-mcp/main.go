@@ -1,4 +1,4 @@
-// Command smtp-send-mcp is an MCP server that sends email over SMTP, in two
+// Command notmuch-mcp is an MCP server that sends email over SMTP, in two
 // steps: prepare a complete preview, then send it after the user approves.
 package main
 
@@ -13,14 +13,14 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/ricardoalcantara/smtp-send-mcp/internal/config"
-	"github.com/ricardoalcantara/smtp-send-mcp/internal/server"
+	"github.com/ricardoalcantara/notmuch-mcp/internal/config"
+	"github.com/ricardoalcantara/notmuch-mcp/internal/server"
 )
 
 // version is set by the release build.
 var version = "dev"
 
-const usage = `usage: smtp-send-mcp [command]
+const usage = `usage: notmuch-mcp [command]
 
 Without a command, runs the server. It is configured by environment variables; see the README.
 
@@ -43,7 +43,7 @@ func main() {
 		os.Exit(2)
 	}
 	if err != nil {
-		fmt.Fprintln(os.Stderr, "smtp-send-mcp:", err)
+		fmt.Fprintln(os.Stderr, "notmuch-mcp:", err)
 		os.Exit(1)
 	}
 }

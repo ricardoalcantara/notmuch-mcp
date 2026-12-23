@@ -18,8 +18,8 @@ import (
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
-	"github.com/ricardoalcantara/smtp-send-mcp/internal/config"
-	"github.com/ricardoalcantara/smtp-send-mcp/internal/smtptest"
+	"github.com/ricardoalcantara/notmuch-mcp/internal/config"
+	"github.com/ricardoalcantara/notmuch-mcp/internal/smtptest"
 )
 
 const token = "sentinel-token-0123456789abcdef-0123456789"

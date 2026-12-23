@@ -1,4 +1,4 @@
-module github.com/ricardoalcantara/smtp-send-mcp
+module github.com/ricardoalcantara/notmuch-mcp
 
 go 1.27
 

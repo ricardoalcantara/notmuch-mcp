@@ -4,8 +4,8 @@
 # Bridge only listens on 127.0.0.1, so the container shares the host's network.
 # The server still listens only on 127.0.0.1.
 services:
-  smtp-send-mcp:
-    image: ghcr.io/ricardoalcantara/smtp-send-mcp:latest
+  notmuch-mcp:
+    image: ghcr.io/ricardoalcantara/notmuch-mcp:latest
     # build: .
     restart: unless-stopped
     user: "${PUID:-10001}:${PGID:-10001}"

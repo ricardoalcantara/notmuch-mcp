@@ -8,7 +8,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/ricardoalcantara/smtp-send-mcp/internal/message"
+	"github.com/ricardoalcantara/notmuch-mcp/internal/message"
 )
 
 var (

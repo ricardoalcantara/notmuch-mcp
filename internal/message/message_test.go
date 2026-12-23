@@ -263,6 +263,7 @@ func TestRejects(t *testing.T) {
 		"file name with a path":    {att(Attachment{Filename: "../a", ContentBase64: "YQ=="}), "attachments[0]"},
 		"file name with backslash": {att(Attachment{Filename: `c:\a`, ContentBase64: "YQ=="}), "attachments[0]"},
 		"file name bidi override":  {att(Attachment{Filename: "a\u202Efdp.exe", ContentBase64: "YQ=="}), "attachments[0]"},
+		"file name encoded word":   {att(Attachment{Filename: "=?utf-8?q?evil=2Eexe?=.txt", ContentBase64: "YQ=="}), "attachments[0]"},
 		"no file name":             {att(Attachment{ContentBase64: "YQ=="}), "attachments[0]"},
 		"long file name":           {att(Attachment{Filename: strings.Repeat("a", 256), ContentBase64: "YQ=="}), "attachments[0]"},
 		"type injection":           {att(Attachment{Filename: "a", ContentType: "text/plain\r\nX: y", ContentBase64: "YQ=="}), "attachments[0]"},

@@ -16,7 +16,7 @@ import (
 	"time"
 	"unicode"
 
-	"github.com/ricardoalcantara/smtp-send-mcp/internal/message"
+	"github.com/ricardoalcantara/notmuch-mcp/internal/message"
 )
 
 // Status is what is known after an attempt.

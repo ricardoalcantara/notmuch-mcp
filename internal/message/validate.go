@@ -67,5 +67,9 @@ func validateFilename(s string) error {
 	if strings.ContainsAny(s, `/\`) || s == "." || s == ".." {
 		return errors.New("must be a file name, not a path")
 	}
+	// Some mail clients decode this in a file name and show another name.
+	if strings.Contains(s, "=?") {
+		return errors.New(`must not contain "=?"`)
+	}
 	return ValidateHeaderText(s)
 }

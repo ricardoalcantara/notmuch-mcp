@@ -12,8 +12,8 @@ jobs:
   test-and-build:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
         with:
           go-version-file: go.mod
       - name: Vet and format
@@ -25,6 +25,6 @@ jobs:
       - name: Build archives
         run: ./scripts/build-release.sh ci
       - name: Build image
-        run: docker build -t smtp-send-mcp:ci .
+        run: docker build -t notmuch-mcp:ci .
       - name: Test image
-        run: E2E_IMAGE=smtp-send-mcp:ci go test ./cmd/smtp-send-mcp -count=1 -timeout 180s
+        run: E2E_IMAGE=notmuch-mcp:ci go test ./cmd/notmuch-mcp -count=1 -timeout 180s

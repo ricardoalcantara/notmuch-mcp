@@ -18,7 +18,7 @@ import (
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
-	"github.com/ricardoalcantara/smtp-send-mcp/internal/smtptest"
+	"github.com/ricardoalcantara/notmuch-mcp/internal/smtptest"
 )
 
 const token = "0123456789abcdef0123456789abcdef"
@@ -37,7 +37,7 @@ func program(t *testing.T, dir string, env map[string]string) func(args ...strin
 	t.Helper()
 	image := os.Getenv("E2E_IMAGE")
 	if image == "" {
-		bin := filepath.Join(t.TempDir(), "smtp-send-mcp")
+		bin := filepath.Join(t.TempDir(), "notmuch-mcp")
 		if out, err := exec.Command("go", "build", "-o", bin, ".").CombinedOutput(); err != nil {
 			t.Fatalf("%v\n%s", err, out)
 		}

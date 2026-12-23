@@ -1,4 +1,4 @@
-/smtp-send-mcp
+/notmuch-mcp
 /bin/
 /dist/
 .env

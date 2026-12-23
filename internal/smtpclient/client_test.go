@@ -10,8 +10,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ricardoalcantara/smtp-send-mcp/internal/message"
-	"github.com/ricardoalcantara/smtp-send-mcp/internal/smtptest"
+	"github.com/ricardoalcantara/notmuch-mcp/internal/message"
+	"github.com/ricardoalcantara/notmuch-mcp/internal/smtptest"
 )
 
 func clientFor(s *smtptest.Server, cert smtptest.Cert) *Client {

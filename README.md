@@ -1,4 +1,4 @@
-# smtp-send-mcp
+# notmuch-mcp
 
 An [MCP](https://modelcontextprotocol.io) server that lets an AI agent send email through any SMTP server, such as [Proton Mail Bridge](https://proton.me/mail/bridge). It only sends: it cannot read or search a mailbox.
 
@@ -93,10 +93,10 @@ Edit `.env` first. `PUID` and `PGID` choose the user and group of the container,
 
 ### With the binary
 
-Each release has archives for Linux and Windows (amd64) and a `checksums.txt`. With the variables above in the environment, run `smtp-send-mcp`. Or build it with Go 1.27:
+Each release has archives for Linux and Windows (amd64) and a `checksums.txt`. With the variables above in the environment, run `notmuch-mcp`. Or build it with Go 1.27:
 
 ```sh
-go build ./cmd/smtp-send-mcp
+go build ./cmd/notmuch-mcp
 ```
 
 ### With Proton Mail Bridge
@@ -149,8 +149,8 @@ go test -race ./...
 The tests use a fake SMTP server on 127.0.0.1 and certificates created on the spot. No email leaves the machine. To run the end-to-end test against the container image (Linux):
 
 ```sh
-docker build -t smtp-send-mcp:test .
-E2E_IMAGE=smtp-send-mcp:test go test ./cmd/smtp-send-mcp -count=1
+docker build -t notmuch-mcp:test .
+E2E_IMAGE=notmuch-mcp:test go test ./cmd/notmuch-mcp -count=1
 ```
 
 A `v*` tag publishes the archives and the container image.

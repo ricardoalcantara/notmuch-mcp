@@ -1,7 +1,7 @@
 # Copy to compose.yaml, and .env.example to .env.
 services:
-  smtp-send-mcp:
-    image: ghcr.io/ricardoalcantara/smtp-send-mcp:latest
+  notmuch-mcp:
+    image: ghcr.io/ricardoalcantara/notmuch-mcp:latest
     # To build it from this repository instead of pulling it:
     # build: .
     restart: unless-stopped
