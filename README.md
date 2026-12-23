@@ -135,7 +135,7 @@ Edit both files first. Reading and sending are marked in `compose.yaml`; remove 
 
 `PUID` and `PGID` choose the user and group of the container, which must be able to read `MAIL_DIR` and `./secrets`. Mail folders are often readable only by their owner, so this is usually the owner of the mail.
 
-The image is Debian with notmuch. It runs without root and without capabilities, and with a read-only file system except for `/tmp`. To use another notmuch configuration, mount it over `/etc/notmuch-config`.
+The image is Debian 13 with notmuch 0.39. It runs without root and without capabilities, and with a read-only file system except for `/tmp`. To use another notmuch configuration, mount it over `/etc/notmuch-config`.
 
 ### With the binary
 

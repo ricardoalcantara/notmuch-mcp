@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -256,7 +257,10 @@ func TestRealBusyIndex(t *testing.T) {
 			case <-stop:
 				return
 			default:
-				s.Run("tag", []string{"+a", "-a"}[i%2], "--", "id:m-0@example.com or id:m-299@example.com")
+				// What a synchronization does: new mail, then tags.
+				s.Write(nmtest.Mail{ID: fmt.Sprintf("new-%d@example.com", i), Subject: "x", Date: nmtest.Epoch.Add(time.Duration(n+i) * time.Minute)})
+				s.Index()
+				s.Run("tag", "+a", "-inbox", "--", "tag:inbox and id:new-"+strconv.Itoa(i)+"@example.com")
 			}
 		}
 	}()
