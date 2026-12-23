@@ -1,4 +1,7 @@
 # Copy to compose.yaml, and .env.example to .env.
+#
+# Reading and sending are independent. Remove the parts marked "reading" to only
+# send, or the part marked "sending" to only read.
 services:
   notmuch-mcp:
     image: ghcr.io/ricardoalcantara/notmuch-mcp:latest
@@ -7,23 +10,36 @@ services:
     restart: unless-stopped
     user: "${PUID:-10001}:${PGID:-10001}"
     read_only: true
+    tmpfs: [/tmp]
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
+    # A crash of notmuch must not leave email in a core dump.
+    ulimits:
+      core: 0
     # Lets an email that is being sent finish.
     stop_grace_period: 35s
     ports:
       - "127.0.0.1:8080:8080"
     environment:
+      AUTH_TOKEN_FILE: /secrets/auth_token
+      ALLOWED_HOSTS: ${ALLOWED_HOSTS:-}
+
+      # Reading
+      NOTMUCH_CONFIG: /etc/notmuch-config
+
+      # Sending
       SMTP_HOST: ${SMTP_HOST:?}
       SMTP_PORT: ${SMTP_PORT:?}
       SMTP_TLS: ${SMTP_TLS:?}
       MAIL_FROM: ${MAIL_FROM:?}
       MAIL_FROM_NAME: ${MAIL_FROM_NAME:-}
-      ALLOWED_HOSTS: ${ALLOWED_HOSTS:-}
       SMTP_USERNAME_FILE: /secrets/smtp_username
       SMTP_PASSWORD_FILE: /secrets/smtp_password
-      AUTH_TOKEN_FILE: /secrets/auth_token
       # For a server with its own certificate:
       # SMTP_CA_FILE: /secrets/ca.pem
     volumes:
       - ./secrets:/secrets:ro
+      # Reading
+      - ${MAIL_DIR:?}:/mail:ro
+      # To replace the default notmuch configuration:
+      # - ./notmuch-config:/etc/notmuch-config:ro

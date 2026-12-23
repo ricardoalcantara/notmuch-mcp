@@ -1,0 +1,8 @@
+# Default configuration of the image. The index is only ever read: another
+# program, such as a synchronization job that runs "notmuch new", writes it.
+[database]
+path=/mail
+[search]
+exclude_tags=
+[maildir]
+synchronize_flags=false

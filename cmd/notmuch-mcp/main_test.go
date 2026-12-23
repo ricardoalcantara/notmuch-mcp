@@ -4,20 +4,25 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
+	"maps"
 	"net"
 	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
+	"github.com/ricardoalcantara/notmuch-mcp/internal/nmtest"
 	"github.com/ricardoalcantara/notmuch-mcp/internal/smtptest"
 )
 
@@ -31,32 +36,82 @@ func (bearer) RoundTrip(r *http.Request) (*http.Response, error) {
 	return http.DefaultTransport.RoundTrip(r)
 }
 
-// program returns the command that runs the server with the settings and the
-// files in dir. It builds the program, or uses the image named by E2E_IMAGE.
-func program(t *testing.T, dir string, env map[string]string) func(args ...string) *exec.Cmd {
+// program returns the command that runs the server with the settings, the files
+// in dir and the mail in store. It builds the program, or uses the image named
+// by E2E_IMAGE, with its default notmuch configuration.
+func program(t *testing.T, dir string, store *nmtest.Store, env map[string]string) func(args ...string) *exec.Cmd {
 	t.Helper()
 	image := os.Getenv("E2E_IMAGE")
 	if image == "" {
-		bin := filepath.Join(t.TempDir(), "notmuch-mcp")
-		if out, err := exec.Command("go", "build", "-o", bin, ".").CombinedOutput(); err != nil {
-			t.Fatalf("%v\n%s", err, out)
-		}
 		return func(args ...string) *exec.Cmd {
-			cmd := exec.Command(bin, args...)
+			cmd := exec.Command(binary(t), args...)
+			cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "HOME=" + dir}
 			for k, v := range env {
-				cmd.Env = append(cmd.Env, k+"="+strings.ReplaceAll(v, "DIR", dir))
+				cmd.Env = append(cmd.Env, k+"="+strings.NewReplacer("DIR", dir, "/etc/notmuch-config", store.Config).Replace(v))
 			}
 			return cmd
 		}
 	}
 	return func(args ...string) *exec.Cmd {
-		run := []string{"run", "--rm", "--network", "host", "--read-only", "--cap-drop", "ALL",
+		run := []string{"run", "--rm", "--network", "host", "--read-only", "--tmpfs", "/tmp", "--cap-drop", "ALL", "--ulimit", "core=0",
 			"--security-opt", "no-new-privileges", "--user", "12345:23456", "-v", dir + ":/files:ro"}
 		for k, v := range env {
 			run = append(run, "-e", k+"="+strings.ReplaceAll(v, "DIR", "/files"))
+			if k == "NOTMUCH_CONFIG" {
+				run = append(run, "-v", store.Dir+":/mail:ro")
+			}
 		}
 		return exec.Command("docker", append(append(run, image), args...)...)
 	}
+}
+
+var build sync.Once
+var built string
+
+func binary(t *testing.T) string {
+	t.Helper()
+	build.Do(func() {
+		built = filepath.Join(buildDir, "notmuch-mcp")
+		if out, err := exec.Command("go", "build", "-o", built, ".").CombinedOutput(); err != nil {
+			t.Fatalf("%v\n%s", err, out)
+		}
+	})
+	return built
+}
+
+var buildDir string
+
+func TestMain(m *testing.M) {
+	var err error
+	if buildDir, err = os.MkdirTemp("", "notmuch-mcp"); err != nil {
+		panic(err)
+	}
+	code := m.Run()
+	os.RemoveAll(buildDir)
+	os.Exit(code)
+}
+
+// mailStore returns an indexed store with one message. The image indexes it
+// with its own notmuch.
+func mailStore(t *testing.T) *nmtest.Store {
+	t.Helper()
+	mail := nmtest.Mail{ID: "a@example.com", Subject: "=?utf-8?q?Reuni=C3=A3o?=", Date: nmtest.Epoch,
+		Headers: "Content-Type: text/html; charset=utf-8\n", Body: "<p>Amanhã às <b>dez</b></p>\n"}
+	image := os.Getenv("E2E_IMAGE")
+	if image == "" {
+		s := nmtest.New(t)
+		s.Write(mail)
+		s.Index()
+		return s
+	}
+	s := nmtest.NewMaildir(t)
+	s.Write(mail)
+	out, err := exec.Command("docker", "run", "--rm", "--user", fmt.Sprintf("%d:%d", os.Getuid(), os.Getgid()), "-v", s.Dir+":/mail",
+		"-e", "NOTMUCH_CONFIG=/etc/notmuch-config", "--entrypoint", "notmuch", image, "new", "--quiet").CombinedOutput()
+	if err != nil {
+		t.Fatalf("%v\n%s", err, out)
+	}
+	return s
 }
 
 func setup(t *testing.T) (*smtptest.Server, string, map[string]string, string) {
@@ -81,34 +136,74 @@ func setup(t *testing.T) (*smtptest.Server, string, map[string]string, string) {
 		"SMTP_HOST": "127.0.0.1", "SMTP_PORT": strconv.Itoa(smtp.Port), "SMTP_TLS": "starttls", "SMTP_CA_FILE": "DIR/ca.pem",
 		"SMTP_USERNAME_FILE": "DIR/username", "SMTP_PASSWORD_FILE": "DIR/password", "AUTH_TOKEN_FILE": "DIR/token",
 		"MAIL_FROM": "sender@example.com", "LISTEN_ADDR": "127.0.0.1", "LISTEN_PORT": port,
+		"NOTMUCH_CONFIG": "/etc/notmuch-config",
 	}, "http://127.0.0.1:" + port
 }
 
-func TestEndToEnd(t *testing.T) {
-	smtp, dir, env, url := setup(t)
-	command := program(t, dir, env)
+// run starts the server, waits until it is healthy and connects to it. The
+// function it returns stops the server and gives its log.
+func run(t *testing.T, command func(args ...string) *exec.Cmd, url string) (*mcp.ClientSession, func() string) {
+	t.Helper()
 	cmd := command()
 	var logs bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &logs, &logs
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
 	}
-	defer cmd.Process.Kill()
+	var once sync.Once
+	stop := func() string {
+		once.Do(func() {
+			if runtime.GOOS == "windows" {
+				cmd.Process.Kill()
+				cmd.Wait()
+				return
+			}
+			cmd.Process.Signal(syscall.SIGTERM)
+			timer := time.AfterFunc(20*time.Second, func() { cmd.Process.Kill() })
+			defer timer.Stop()
+			if err := cmd.Wait(); err != nil {
+				t.Errorf("did not stop cleanly: %v", err)
+			}
+		})
+		return logs.String()
+	}
+	t.Cleanup(func() { stop() })
 
-	healthy := false
 	for range 200 {
 		if resp, err := http.Get(url + "/health"); err == nil {
 			resp.Body.Close()
-			healthy = resp.StatusCode == http.StatusOK
-			break
+			if resp.StatusCode == http.StatusOK {
+				cs, err := mcp.NewClient(&mcp.Implementation{Name: "e2e", Version: "1"}, nil).Connect(context.Background(),
+					&mcp.StreamableClientTransport{Endpoint: url + "/mcp", HTTPClient: &http.Client{Transport: bearer{}}}, nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { cs.Close() })
+				return cs, stop
+			}
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
-	if !healthy {
-		cmd.Process.Kill()
-		cmd.Wait()
-		t.Fatalf("the server did not start:\n%s", logs.String())
+	t.Fatalf("the server did not start:\n%s", stop())
+	return nil, nil
+}
+
+func call(t *testing.T, cs *mcp.ClientSession, tool string, args map[string]any, out any) {
+	t.Helper()
+	r, err := cs.CallTool(context.Background(), &mcp.CallToolParams{Name: tool, Arguments: args})
+	if err != nil || r.IsError {
+		t.Fatalf("%s: %v %+v", tool, err, r)
 	}
+	if err := json.Unmarshal([]byte(r.Content[0].(*mcp.TextContent).Text), out); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Search, read, prepare and send.
+func TestEndToEnd(t *testing.T) {
+	smtp, dir, env, url := setup(t)
+	command := program(t, dir, mailStore(t), env)
+	cs, stop := run(t, command, url)
 	if out, err := command("health").CombinedOutput(); err != nil {
 		t.Errorf("health command: %v\n%s", err, out)
 	}
@@ -121,57 +216,113 @@ func TestEndToEnd(t *testing.T) {
 		t.Errorf("without a token: %d", resp.StatusCode)
 	}
 
-	ctx := context.Background()
-	cs, err := mcp.NewClient(&mcp.Implementation{Name: "e2e", Version: "1"}, nil).Connect(ctx,
-		&mcp.StreamableClientTransport{Endpoint: url + "/mcp", HTTPClient: &http.Client{Transport: bearer{}}}, nil)
-	if err != nil {
-		t.Fatal(err)
+	var found struct {
+		Threads []struct {
+			ThreadID string `json:"thread_id"`
+			Subject  string
+		}
 	}
-	defer cs.Close()
-	r, err := cs.CallTool(ctx, &mcp.CallToolParams{Name: "prepare_email", Arguments: map[string]any{
-		"to": []string{"to@example.com"}, "subject": "Olá", "text": "Test",
-	}})
-	if err != nil || r.IsError {
-		t.Fatalf("%v %+v", err, r)
+	call(t, cs, "search_email", map[string]any{"query": "subject:reunião and date:2026-03-01..2026-03-01"}, &found)
+	if len(found.Threads) != 1 || found.Threads[0].Subject != "Reunião" {
+		t.Fatalf("%+v", found)
 	}
-	var prepared struct{ ID string }
-	if err := json.Unmarshal([]byte(r.Content[0].(*mcp.TextContent).Text), &prepared); err != nil {
-		t.Fatal(err)
+	type message struct {
+		MessageID string `json:"message_id"`
+		Text      string
 	}
-	r, err = cs.CallTool(ctx, &mcp.CallToolParams{Name: "send_email", Arguments: map[string]any{"id": prepared.ID}})
-	if err != nil || r.IsError {
-		t.Fatalf("%v %+v", err, r)
+	var thread struct{ Messages []message }
+	call(t, cs, "read_thread", map[string]any{"thread_id": found.Threads[0].ThreadID}, &thread)
+	if len(thread.Messages) != 1 || thread.Messages[0].Text != "Amanhã às dez" {
+		t.Fatalf("%+v", thread)
 	}
-	if n := len(smtp.Messages()); n != 1 {
-		t.Errorf("%d messages", n)
+	var single message
+	call(t, cs, "read_email", map[string]any{"message_id": thread.Messages[0].MessageID}, &single)
+	if single != thread.Messages[0] {
+		t.Errorf("%+v", single)
 	}
 
-	if runtime.GOOS != "windows" {
-		cmd.Process.Signal(syscall.SIGTERM)
-		if err := cmd.Wait(); err != nil {
-			t.Errorf("did not stop cleanly: %v", err)
+	var prepared struct{ ID string }
+	call(t, cs, "prepare_email", map[string]any{"to": []string{"to@example.com"}, "subject": "Olá", "text": single.Text}, &prepared)
+	if n := len(smtp.Messages()); n != 0 {
+		t.Errorf("%d messages before send_email", n)
+	}
+	var sent struct{ Status string }
+	call(t, cs, "send_email", map[string]any{"id": prepared.ID}, &sent)
+	if n := len(smtp.Messages()); n != 1 || sent.Status != "accepted_by_server" {
+		t.Errorf("%d messages, %+v", n, sent)
+	}
+	if logs := stop(); runtime.GOOS != "windows" && !strings.Contains(logs, "shutting down") {
+		t.Errorf("log:\n%s", logs)
+	}
+}
+
+func without(env map[string]string, prefixes ...string) map[string]string {
+	env = maps.Clone(env)
+	maps.DeleteFunc(env, func(name, _ string) bool {
+		return slices.ContainsFunc(prefixes, func(p string) bool { return strings.HasPrefix(name, p) })
+	})
+	return env
+}
+
+func TestReadingAndSendingAreIndependent(t *testing.T) {
+	_, dir, env, url := setup(t)
+	store := mailStore(t)
+	for name, tc := range map[string]struct {
+		env  map[string]string
+		want string
+	}{
+		"only read": {without(env, "SMTP_", "MAIL_"), "read_email read_thread search_email"},
+		"only send": {without(env, "NOTMUCH_"), "prepare_email send_email"},
+	} {
+		cs, stop := run(t, program(t, dir, store, tc.env), url)
+		r, err := cs.ListTools(context.Background(), nil)
+		if err != nil {
+			t.Fatal(err)
 		}
-		if !strings.Contains(logs.String(), "shutting down") {
-			t.Errorf("log:\n%s", logs.String())
+		var tools []string
+		for _, tool := range r.Tools {
+			tools = append(tools, tool.Name)
+		}
+		slices.Sort(tools)
+		if got := strings.Join(tools, " "); got != tc.want {
+			t.Errorf("%s: %s", name, got)
+		}
+		cs.Close()
+		stop()
+	}
+}
+
+func TestDoesNotStart(t *testing.T) {
+	_, dir, env, _ := setup(t)
+	empty := nmtest.NewMaildir(t)
+	half := without(env, "SMTP_HOST")
+	for name, tc := range map[string]struct {
+		env  map[string]string
+		want string
+	}{
+		"without a token":       {without(env, "AUTH_"), "AUTH_TOKEN_FILE"},
+		"with nothing to do":    {without(env, "SMTP_", "MAIL_", "NOTMUCH_"), "nothing to do"},
+		"with half of sending":  {half, "SMTP_HOST"},
+		"without a mail index":  {env, "cannot open the notmuch index"},
+		"with a missing config": {with(env, "NOTMUCH_CONFIG", "DIR/nope"), "NOTMUCH_CONFIG"},
+	} {
+		if name == "without a mail index" {
+			if os.Getenv("E2E_IMAGE") == "" {
+				nmtest.Notmuch(t)
+			}
+		}
+		cmd := program(t, dir, empty, tc.env)()
+		timer := time.AfterFunc(20*time.Second, func() { cmd.Process.Kill() })
+		out, err := cmd.CombinedOutput()
+		timer.Stop()
+		if err == nil || !strings.Contains(string(out), tc.want) {
+			t.Errorf("%s: %v\n%s", name, err, out)
 		}
 	}
 }
 
-func TestDoesNotStartWithoutToken(t *testing.T) {
-	_, dir, env, _ := setup(t)
-	delete(env, "AUTH_TOKEN_FILE")
-	done := make(chan struct{})
-	cmd := program(t, dir, env)()
-	time.AfterFunc(20*time.Second, func() {
-		select {
-		case <-done:
-		default:
-			cmd.Process.Kill()
-		}
-	})
-	out, err := cmd.CombinedOutput()
-	close(done)
-	if err == nil || !strings.Contains(string(out), "AUTH_TOKEN_FILE") {
-		t.Errorf("%v\n%s", err, out)
-	}
+func with(env map[string]string, name, value string) map[string]string {
+	env = maps.Clone(env)
+	env[name] = value
+	return env
 }

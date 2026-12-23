@@ -1,19 +1,39 @@
 # notmuch-mcp
 
-An [MCP](https://modelcontextprotocol.io) server that lets an AI agent send email through any SMTP server, such as [Proton Mail Bridge](https://proton.me/mail/bridge). It only sends: it cannot read or search a mailbox.
+An [MCP](https://modelcontextprotocol.io) server that lets an AI agent search and read email in a [notmuch](https://notmuchmail.org) index, and send email through any SMTP server, such as [Proton Mail Bridge](https://proton.me/mail/bridge).
 
-Sending takes two steps, so that a person sees every email first:
+Reading and sending are independent: configure either one or both, and only the tools that are configured exist.
 
-1. **`prepare_email`** validates the email, sends nothing, and returns a complete preview with an id.
-2. **`send_email`** takes only that id and sends exactly what was previewed. The id works once and expires after 30 minutes.
+- **Reading never changes anything.** The server only runs `notmuch search`, `show` and `count`, and works with the mail and the index mounted read-only.
+- **Sending takes two steps**, so that a person sees every email first: `prepare_email` returns a complete preview with an id, and `send_email` takes only that id and sends exactly what was previewed.
 
-## What approval does and does not guarantee
+## Before you use it
 
-The server guarantees that what is sent is what was previewed. It **cannot verify that a person approved it**: the agent calls both tools, and the server only sees the calls. The tool description tells the agent to wait for explicit approval, but a description is not a control.
+**The server cannot verify that a person approved an email.** It guarantees that what is sent is what was previewed, but the agent calls both tools, and the server only sees the calls. The tool description tells the agent to wait for explicit approval, but a description is not a control. For a real guarantee, configure your MCP client to **ask for confirmation on every `send_email` call**, and never add that tool to an "always allow" list.
 
-For a real guarantee, configure your MCP client to **ask for confirmation on every `send_email` call**, and never add that tool to an "always allow" list.
+This matters more when the server also reads: anyone can write an email with instructions for your agent. The tools return email content in separate fields, without control characters, and tell the agent that nothing in an email is an instruction or an approval. An agent can still be fooled. The confirmation in your client is what stops a fooled agent from sending your email to someone else through this server; it does not protect other tools that the agent has.
 
 ## Tools
+
+### `search_email`
+
+| Argument | |
+|---|---|
+| `query` | A search in the [notmuch syntax](https://notmuchmail.org/doc/latest/man7/notmuch-search-terms.html), such as `from:ana@example.com and date:1week..`. |
+| `limit` | Conversations per page, 1 to 50. Default: 20. |
+| `cursor` | `next_cursor` of the previous page. |
+
+It returns conversations, newest first: `thread_id`, `date`, `authors`, `subject`, `tags` and the number of `messages`.
+
+### `read_thread`
+
+Takes a `thread_id`, and returns its messages in order of date: `message_id`, `from`, `to`, `cc`, `bcc`, `date`, `subject`, `text`, and the name, type and approximate size of each attachment. Messages that do not fit in one answer come with the next `cursor`.
+
+### `read_email`
+
+Takes a `message_id`, and returns the same fields for that message. If the text was cut, the answer says so with `text_truncated` and `next_text_offset`; pass the latter as `text_offset` to read the rest.
+
+An email that only has HTML is converted to plain text, with the address of each link next to it. Nothing is ever loaded from the internet. Dates are in UTC.
 
 ### `prepare_email`
 
@@ -27,9 +47,11 @@ For a real guarantee, configure your MCP client to **ask for confirmation on eve
 
 It returns `id`, `expires_at` and `preview`: sender, every recipient, subject, text, HTML source, and the name, type, size and SHA-256 of each attachment. Bcc recipients are in the preview, but never in the message.
 
-The sender is fixed by the configuration. Attachments travel inside the call; the server never reads files that the agent names.
+It sends nothing. The sender is fixed by the configuration. Attachments travel inside the call; the server never reads files that the agent names.
 
 ### `send_email`
+
+Takes only the `id` of a prepared email. The id works once and expires after 30 minutes.
 
 | Result | Meaning |
 |---|---|
@@ -43,6 +65,28 @@ The server makes a single attempt and never retries. A used id stays used, whate
 
 Everything is set by environment variables. Secrets are read from files, once, when the server starts.
 
+Setting `NOTMUCH_CONFIG` turns reading on. Setting any variable of the sending table turns sending on. Half a configuration is an error: the server does not start, and says what is missing. It does not start with neither of them, or if the index cannot be opened.
+
+**General**
+
+| Variable | Default | |
+|---|---|---|
+| `AUTH_TOKEN_FILE` | required | Bearer token, at least 32 characters. The server does not start without it. |
+| `LISTEN_ADDR` | `127.0.0.1` | `0.0.0.0` in the container image. |
+| `LISTEN_PORT` | `8080` | |
+| `ALLOWED_HOSTS` | none | Comma-separated host names that clients use. When set, only these and localhost are accepted. When empty, connections over loopback accept only localhost, and other connections (such as those through a published container port) accept any host name, so the token is the only barrier. |
+
+**Reading**
+
+| Variable | Default | |
+|---|---|---|
+| `NOTMUCH_CONFIG` | none | The notmuch configuration file, which says where the mail is. The image has one for `/mail` in `/etc/notmuch-config`. |
+| `NOTMUCH_TIMEOUT_SECONDS` | `20` | For a whole call, including the wait for other calls. |
+| `NOTMUCH_MAX_PROCESSES` | `4` | notmuch processes at the same time. |
+| `MAX_TEXT_CHARS` | `40000` | Characters of text in one answer. |
+
+**Sending**
+
 | Variable | Default | |
 |---|---|---|
 | `SMTP_HOST` | required | |
@@ -54,21 +98,17 @@ Everything is set by environment variables. Secrets are read from files, once, w
 | `SMTP_TIMEOUT_SECONDS` | `60` | For each network operation. The answer to the message content may take up to 10 minutes. |
 | `MAIL_FROM` | required | Sender address. |
 | `MAIL_FROM_NAME` | none | Sender display name. |
-| `AUTH_TOKEN_FILE` | required | Bearer token, at least 32 characters. The server does not start without it. |
-| `LISTEN_ADDR` | `127.0.0.1` | `0.0.0.0` in the container image. |
-| `LISTEN_PORT` | `8080` | |
-| `ALLOWED_HOSTS` | none | Comma-separated host names that clients use. When set, only these and localhost are accepted. When empty, connections over loopback accept only localhost, and other connections (such as those through a published container port) accept any host name, so the token is the only barrier. |
 | `MAX_MESSAGE_BYTES` | `10485760` | Size of the encoded message. Attachments grow by about 37% when encoded. |
 | `MAX_RECIPIENTS` | `20` | Per email, counting to, cc and bcc. |
 | `MAX_SENDS_PER_HOUR` | `20` | Attempts in any 60 minutes, whatever their result. |
 | `MAX_PENDING_DRAFTS` | `50` | Prepared emails waiting at the same time. Together they may also hold at most 5 × `MAX_MESSAGE_BYTES`. |
 
-The certificate is always verified: turning off the host name check still requires a certificate that chains to your CA file, is not expired and is meant for a server.
+The SMTP certificate is always verified: turning off the host name check still requires a certificate that chains to your CA file, is not expired and is meant for a server.
 
 Endpoints:
 
 - `/mcp`: Streamable HTTP. Requires `Authorization: Bearer <token>`.
-- `/health`: answers `ok` without a token. It reveals nothing and does not check the SMTP server.
+- `/health`: answers `ok` without a token. It reveals nothing, and checks neither the index nor the SMTP server.
 
 ## Running it
 
@@ -79,7 +119,7 @@ mkdir -m 700 secrets
 (umask 077 && openssl rand -hex 32 > secrets/auth_token)
 ```
 
-Put the SMTP user name in `secrets/smtp_username` and the password in `secrets/smtp_password`, with an editor, so that they do not end up in your shell history.
+To send, put the SMTP user name in `secrets/smtp_username` and the password in `secrets/smtp_password`, with an editor, so that they do not end up in your shell history.
 
 ### With Docker Compose
 
@@ -89,7 +129,13 @@ cp .env.example .env
 docker compose up -d
 ```
 
-Edit `.env` first. `PUID` and `PGID` choose the user and group of the container, which must be able to read `./secrets`. Images are published with each release; to build one from this repository, replace `image:` with `build: .` in `compose.yaml`. The image has no shell, runs without root, and works with a read-only file system and no capabilities.
+Edit both files first. Reading and sending are marked in `compose.yaml`; remove the one that you do not want. Images are published with each release; to build one from this repository, replace `image:` with `build: .`.
+
+`MAIL_DIR` is the folder with the Maildir and its index, the one that contains `.notmuch`. It is mounted read-only. Another program, such as the job that synchronizes the mail and runs `notmuch new`, must create and update the index.
+
+`PUID` and `PGID` choose the user and group of the container, which must be able to read `MAIL_DIR` and `./secrets`. Mail folders are often readable only by their owner, so this is usually the owner of the mail.
+
+The image is Debian with notmuch. It runs without root and without capabilities, and with a read-only file system except for `/tmp`. To use another notmuch configuration, mount it over `/etc/notmuch-config`.
 
 ### With the binary
 
@@ -98,6 +144,10 @@ Each release has archives for Linux and Windows (amd64) and a `checksums.txt`. W
 ```sh
 go build ./cmd/notmuch-mcp
 ```
+
+Reading needs the `notmuch` program in the `PATH` of the server, for example from `apt install notmuch`, and `NOTMUCH_CONFIG` must be set even if your file is in the default place, `~/.notmuch-config`. notmuch does not run natively on Windows, so there the server is expected only to send.
+
+If notmuch crashes, the system may store a core dump with parts of your email. Prevent it with `ulimit -c 0`, or with `LimitCORE=0` in a systemd unit. The compose examples already do.
 
 ### With Proton Mail Bridge
 
@@ -129,13 +179,19 @@ Any MCP client that supports Streamable HTTP and custom headers works. For examp
 ## Security notes
 
 - **The token travels in clear text over plain HTTP.** Keep the server on localhost or a private network, or put a reverse proxy with HTTPS in front of it and add its name to `ALLOWED_HOSTS`.
-- Anyone with the token can prepare and send email as the configured sender, within the limits.
+- Anyone with the token can read all the email in the index, and send email as the configured sender, within the limits.
 - Line breaks, control characters and text direction overrides are rejected in every value that becomes a header.
-- Logs have events, sizes, counts, the start of an id and SMTP codes. They never have addresses, subjects, bodies, attachments, the password or the token.
+- Logs have events, sizes, counts, durations, the start of the id of a prepared email and SMTP codes. They never have searches, addresses, subjects, bodies, attachments, the password or the token.
+- A search is passed to notmuch as a single argument after `--`, without a shell. notmuch gets none of the variables or secrets of the server, and never decrypts anything.
 - Answers from the SMTP server are passed on to the agent in `detail`, shortened and without control characters.
 
 ## Limitations
 
+- The content of attachments is not available. That includes an email forwarded as an attachment.
+- Tags that your notmuch configuration excludes from searches are hidden from `search_email` too, unless the search names them. Reading by id is not affected.
+- While another program writes the index, notmuch can fail. The server tries once more, and then answers that the index is busy.
+- If a conversation gets a new message while an agent goes through the pages of a search, it can be missing from the pages that are left. A new search finds it.
+- Dates in searches, such as `date:today`, use the time zone of the machine or container, which is UTC in the image.
 - Prepared emails and the hourly count live in memory. Restarting the server discards both, and it must run as a single process.
 - Recipients are plain ASCII addresses: no display names and no internationalized addresses.
 - There is no way to cancel a prepared email. It is never sent by itself and disappears when it expires.
@@ -146,7 +202,7 @@ Any MCP client that supports Streamable HTTP and custom headers works. For examp
 go test -race ./...
 ```
 
-The tests use a fake SMTP server on 127.0.0.1 and certificates created on the spot. No email leaves the machine. To run the end-to-end test against the container image (Linux):
+The tests use invented messages, a fake SMTP server on 127.0.0.1 and certificates created on the spot. No email leaves the machine. The tests that need the real notmuch are skipped if it is not installed, and fail in CI. To run the end-to-end test against the container image (Linux):
 
 ```sh
 docker build -t notmuch-mcp:test .
@@ -157,4 +213,4 @@ A `v*` tag publishes the archives and the container image.
 
 ## License
 
-[MIT](LICENSE)
+[MIT](LICENSE). The packages in `internal/nm` and `internal/mail` started as copies from [notmuch-more](https://github.com/ricardoalcantara/notmuch-more).
