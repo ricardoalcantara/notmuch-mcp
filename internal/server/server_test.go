@@ -317,6 +317,26 @@ func TestClientDisconnectsWhileSending(t *testing.T) {
 	waitFor(t, func() bool { return strings.Contains(f.logs.String(), `"status":"accepted_by_server"`) })
 }
 
+// The SDK does not pass a disconnection on today; this holds even if it does.
+func TestCancelledCallStillSends(t *testing.T) {
+	cert := smtptest.Issued(t, nil)
+	smtp := smtptest.Start(t, smtptest.Options{Cert: cert})
+	srv := New(&config.Config{
+		SMTPHost: "127.0.0.1", SMTPPort: smtp.Port, RootCAs: cert.Pool(), Username: "user", Password: "password",
+		SMTPTimeout: 5 * time.Second, From: mail.Address{Address: "sender@example.com"},
+		MaxMessageBytes: 1 << 20, MaxRecipients: 1, MaxSendsPerHour: 1, MaxPendingDrafts: 1,
+	}, "test", slog.New(slog.DiscardHandler))
+	_, p, err := srv.prepare(context.Background(), nil, prepareInput{To: []string{"to@example.com"}, Subject: "s", Text: "t"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if r, out, err := srv.send(ctx, nil, sendInput{ID: p.ID}); err != nil || r != nil || out.Status != "accepted_by_server" {
+		t.Fatalf("%+v %+v %v", r, out, err)
+	}
+}
+
 func waitFor(t *testing.T, ok func() bool) {
 	t.Helper()
 	for range 500 {
