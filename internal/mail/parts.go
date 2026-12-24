@@ -11,9 +11,10 @@ import (
 
 // View is what a message shows.
 type View struct {
-	Text        string // uncleaned
-	FromHTML    bool   // Text, or some of it, was converted from HTML
-	Attachments []Attachment
+	Text          string // uncleaned
+	FromHTML      bool   // Text, or some of it, was converted from HTML
+	HTMLAvailable bool   // the message has an HTML version that is not in Text
+	Attachments   []Attachment
 }
 
 // Attachment is one part that is not in the text.
@@ -32,6 +33,8 @@ type segment struct {
 }
 
 type walker struct {
+	preferHTML  bool
+	skippedHTML bool // an HTML version was left out
 	attachments []Attachment
 	inline      []Attachment // with a Content-ID, sorted out in Analyze
 	html        bool         // the message has an HTML body
@@ -39,9 +42,9 @@ type walker struct {
 
 // Analyze walks a message body. Every part shown inline is in the text, in
 // order, except that only one version of a multipart/alternative is: the plain
-// text, unless it is empty.
-func Analyze(body []nm.Part) View {
-	var w walker
+// text, unless it is empty or the caller prefers HTML.
+func Analyze(body []nm.Part, preferHTML bool) View {
+	w := walker{preferHTML: preferHTML}
 	var segments []segment
 	for _, p := range body {
 		segments = append(segments, w.walk(p, 0)...)
@@ -59,6 +62,7 @@ func Analyze(body []nm.Part) View {
 		}
 	}
 	v.Text = strings.Join(texts, "\n\n")
+	v.HTMLAvailable = w.skippedHTML
 	v.Attachments = w.attachments
 	// Inline parts with a Content-ID are hidden only when they are images
 	// that the HTML body can show.
@@ -81,6 +85,10 @@ func isPlainText(s []segment) bool {
 	return !blank
 }
 
+func hasHTML(s []segment) bool {
+	return slices.ContainsFunc(s, func(s segment) bool { return s.html && strings.TrimSpace(s.text) != "" })
+}
+
 func (w *walker) walk(p nm.Part, depth int) []segment {
 	ct := strings.ToLower(strings.TrimSpace(p.ContentType))
 	a := Attachment{Name: p.Filename, Type: ct, Size: DecodedSize(p)}
@@ -95,7 +103,12 @@ func (w *walker) walk(p nm.Part, depth int) []segment {
 		if ct != "multipart/alternative" || len(versions) == 0 {
 			return slices.Concat(versions...)
 		}
+		html := slices.IndexFunc(versions, hasHTML)
+		if w.preferHTML && html >= 0 {
+			return versions[html]
+		}
 		if i := slices.IndexFunc(versions, isPlainText); i >= 0 {
+			w.skippedHTML = w.skippedHTML || html >= 0
 			return versions[i]
 		}
 		return versions[len(versions)-1]

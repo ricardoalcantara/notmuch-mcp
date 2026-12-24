@@ -191,6 +191,39 @@ func TestHTMLOnly(t *testing.T) {
 	}
 }
 
+func TestUselessTextVersion(t *testing.T) {
+	t.Parallel()
+	s := nmtest.New(t)
+	s.Write(nmtest.Mail{ID: "both@example.com", Subject: "invoice", Date: nmtest.Epoch,
+		Headers: "MIME-Version: 1.0\nContent-Type: multipart/alternative; boundary=b\n",
+		Body: "--b\nContent-Type: text/plain\n\nYour mail client does not support HTML.\n" +
+			"--b\nContent-Type: text/html\n\n<p>Total: 10</p><p>" + strings.Repeat("word ", 500) + "end</p>\n--b--\n"})
+	s.Write(nmtest.Mail{ID: "plain@example.com", Subject: "plain", Date: nmtest.Epoch, Body: "Only this.\n"})
+	s.Index()
+	cs := startReading(t, s, nil).connect(t)
+
+	th := get[threadOutput](t, cs, "read_thread", map[string]any{"thread_id": searchFor(t, cs, "subject:invoice").Threads[0].ThreadID})
+	for _, m := range []messageOutput{readMail(t, cs, "both@example.com"), th.Messages[0]} {
+		if m.Text != "Your mail client does not support HTML." || m.TextSource != "plain" || !m.HTMLVersionAvailable {
+			t.Errorf("%+v", m)
+		}
+	}
+	args := map[string]any{"message_id": "both@example.com", "html_version": true}
+	first := get[messageOutput](t, cs, "read_email", args)
+	if !strings.HasPrefix(first.Text, "Total: 10\n") || first.TextSource != "html" || first.HTMLVersionAvailable || first.NextTextOffset != 2000 {
+		t.Errorf("%+v", first)
+	}
+	args["text_offset"] = first.NextTextOffset
+	if rest := get[messageOutput](t, cs, "read_email", args); !strings.HasSuffix(rest.Text, "word end") || rest.TextTruncated {
+		t.Errorf("%+v", rest)
+	}
+	// There is nothing else to show, and text_source says so.
+	m := get[messageOutput](t, cs, "read_email", map[string]any{"message_id": "plain@example.com", "html_version": true})
+	if m.Text != "Only this." || m.TextSource != "plain" || m.HTMLVersionAvailable {
+		t.Errorf("%+v", m)
+	}
+}
+
 func TestHugeEmail(t *testing.T) {
 	t.Parallel()
 	s := nmtest.New(t)

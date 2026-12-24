@@ -6,6 +6,8 @@ import (
 	"strings"
 	"unicode"
 	"unicode/utf8"
+
+	"github.com/ricardoalcantara/notmuch-mcp/internal/mail"
 )
 
 const (
@@ -28,6 +30,22 @@ func ValidateAddress(s string) error {
 	return nil
 }
 
+// flags are the only emoji with invisible copies of ASCII: England, Scotland
+// and Wales. Any other use of those characters hides text.
+var flags = strings.NewReplacer(
+	"\U0001F3F4\U000E0067\U000E0062\U000E0065\U000E006E\U000E0067\U000E007F", "",
+	"\U0001F3F4\U000E0067\U000E0062\U000E0073\U000E0063\U000E0074\U000E007F", "",
+	"\U0001F3F4\U000E0067\U000E0062\U000E0077\U000E006C\U000E0073\U000E007F", "")
+
+// checkHonest rejects characters that would make the preview look different
+// from what is sent.
+func checkHonest(s string) error {
+	if strings.ContainsFunc(flags.Replace(s), mail.Misleading) {
+		return errors.New("must not contain text direction overrides or invisible characters")
+	}
+	return nil
+}
+
 // ValidateHeaderText rejects anything that could end a header line or make the
 // text display differently from what it contains.
 func ValidateHeaderText(s string) error {
@@ -35,14 +53,11 @@ func ValidateHeaderText(s string) error {
 		return errors.New("is not valid UTF-8")
 	}
 	for _, r := range s {
-		switch {
-		case unicode.IsControl(r), r == '\u2028', r == '\u2029':
+		if unicode.IsControl(r) || r == '\u2028' || r == '\u2029' {
 			return errors.New("must not contain line breaks or control characters")
-		case r >= '\u202A' && r <= '\u202E', r >= '\u2066' && r <= '\u2069':
-			return errors.New("must not contain text direction overrides")
 		}
 	}
-	return nil
+	return checkHonest(s)
 }
 
 func validateBody(s string) error {
@@ -54,7 +69,7 @@ func validateBody(s string) error {
 			return errors.New("must not contain control characters")
 		}
 	}
-	return nil
+	return checkHonest(s)
 }
 
 func validateFilename(s string) error {

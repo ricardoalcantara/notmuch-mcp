@@ -33,6 +33,8 @@ Takes a `thread_id`, and returns its messages in order of date: `message_id`, `f
 
 Takes a `message_id`, and returns the same fields for that message. If the text was cut, the answer says so with `text_truncated` and `next_text_offset`; pass the latter as `text_offset` to read the rest.
 
+Many emails have a plain text and an HTML version, and the plain text is the one returned. When there is also an HTML version, the answer has `html_version_available`. Some senders write only a notice in the plain text; to read the other version, converted to plain text, set `html_version` to `true`.
+
 An email that only has HTML is converted to plain text, with the address of each link next to it. Nothing is ever loaded from the internet. Dates are in UTC.
 
 ### `prepare_email`
@@ -180,7 +182,7 @@ Any MCP client that supports Streamable HTTP and custom headers works. For examp
 
 - **The token travels in clear text over plain HTTP.** Keep the server on localhost or a private network, or put a reverse proxy with HTTPS in front of it and add its name to `ALLOWED_HOSTS`.
 - Anyone with the token can read all the email in the index, and send email as the configured sender, within the limits.
-- Line breaks, control characters and text direction overrides are rejected in every value that becomes a header.
+- Line breaks and control characters are rejected in every value that becomes a header. Text direction overrides and the invisible Unicode copies of ASCII are rejected in the whole email, so that the preview does not look different from what is sent.
 - Logs have events, sizes, counts, durations, the start of the id of a prepared email and SMTP codes. They never have searches, addresses, subjects, bodies, attachments, the password or the token.
 - A search is passed to notmuch as a single argument after `--`, without a shell. notmuch gets none of the variables or secrets of the server, and never decrypts anything.
 - Answers from the SMTP server are passed on to the agent in `detail`, shortened and without control characters.

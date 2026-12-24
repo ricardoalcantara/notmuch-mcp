@@ -53,7 +53,7 @@ func TestAnalyze(t *testing.T) {
 		"empty": {"", "", false, ""},
 	} {
 		t.Run(name, func(t *testing.T) {
-			v := Analyze(body(t, "["+tc.body+"]"))
+			v := Analyze(body(t, "["+tc.body+"]"), false)
 			var files []string
 			for _, a := range v.Attachments {
 				size, _ := json.Marshal(a.Size)
@@ -61,6 +61,44 @@ func TestAnalyze(t *testing.T) {
 			}
 			if v.Text != tc.text || v.FromHTML != tc.html || strings.Join(files, ", ") != tc.files {
 				t.Errorf("%+v", v)
+			}
+		})
+	}
+}
+
+func TestHTMLVersion(t *testing.T) {
+	const (
+		stub  = `{"content-type":"text/plain","content":"Your mail client does not support HTML."}`
+		html  = `{"content-type":"text/html","content":"<p>Total: 10</p>"}`
+		blank = `{"content-type":"text/html","content":" "}`
+		logo  = `{"content-type":"image/png","content-id":"logo@x","filename":"logo.png"}`
+		note  = `{"content-type":"text/plain","content":"footer"}`
+	)
+	multi := func(kind string, parts ...string) string {
+		return `{"content-type":"multipart/` + kind + `","content":[` + strings.Join(parts, ",") + `]}`
+	}
+	const plain = "Your mail client does not support HTML."
+	for name, tc := range map[string]struct {
+		body, text, asHTML string
+		available          bool
+	}{
+		"both":                  {multi("alternative", stub, html), plain, "Total: 10", true},
+		"html first":            {multi("alternative", html, stub), plain, "Total: 10", true},
+		"html with images":      {multi("alternative", stub, multi("related", html, logo)), plain, "Total: 10", true},
+		"inside mixed":          {multi("mixed", multi("alternative", stub, html), note), plain + "\n\nfooter", "Total: 10\n\nfooter", true},
+		"nested alternatives":   {multi("alternative", stub, multi("mixed", multi("alternative", note, html))), plain, "Total: 10", true},
+		"plain only":            {stub, plain, plain, false},
+		"blank html":            {multi("alternative", stub, blank), plain, plain, false},
+		"html already shown":    {multi("alternative", `{"content-type":"text/plain","content":""}`, html), "Total: 10", "Total: 10", false},
+		"html is not a version": {multi("mixed", stub, html), plain + "\n\nTotal: 10", plain + "\n\nTotal: 10", false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			parts := body(t, "["+tc.body+"]")
+			if v := Analyze(parts, false); v.Text != tc.text || v.HTMLAvailable != tc.available {
+				t.Errorf("%+v", v)
+			}
+			if v := Analyze(parts, true); v.Text != tc.asHTML || v.HTMLAvailable || len(v.Attachments) != 0 {
+				t.Errorf("as HTML: %+v", v)
 			}
 		})
 	}
@@ -74,7 +112,7 @@ func TestDeeplyNestedMultipart(t *testing.T) {
 	}
 	parts := body(t, "["+js+"]")
 	start := time.Now()
-	v := Analyze(parts)
+	v := Analyze(parts, false)
 	if v.Text != "" || len(v.Attachments) != 1 || v.Attachments[0].Type != "multipart/mixed" {
 		t.Errorf("%d bytes of text, %+v", len(v.Text), v.Attachments)
 	}

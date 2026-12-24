@@ -77,6 +77,7 @@ func TestRejectsBadConfiguration(t *testing.T) {
 		"no sender":               {func(t *testing.T, e map[string]string) { delete(e, "MAIL_FROM") }, "MAIL_FROM"},
 		"sender injection":        {func(t *testing.T, e map[string]string) { e["MAIL_FROM"] = "a@example.com\r\nBcc: b@example.com" }, "MAIL_FROM"},
 		"sender name injection":   {func(t *testing.T, e map[string]string) { e["MAIL_FROM_NAME"] = "A\r\nBcc: b@example.com" }, "MAIL_FROM_NAME"},
+		"sender name hides text":  {func(t *testing.T, e map[string]string) { e["MAIL_FROM_NAME"] = "A\U000E0070" }, "MAIL_FROM_NAME"},
 		"username only":           {func(t *testing.T, e map[string]string) { delete(e, "SMTP_PASSWORD_FILE") }, "together"},
 		"password only":           {func(t *testing.T, e map[string]string) { delete(e, "SMTP_USERNAME_FILE") }, "together"},
 		"skip name without CA":    {func(t *testing.T, e map[string]string) { e["SMTP_TLS_SKIP_HOSTNAME_CHECK"] = "true" }, "SMTP_CA_FILE"},

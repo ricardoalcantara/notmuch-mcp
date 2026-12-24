@@ -225,6 +225,29 @@ func TestSubjectLooksEncoded(t *testing.T) {
 	}
 }
 
+// What people really write must pass, although it is made of characters that
+// are not visible by themselves.
+func TestAcceptsEmojiAndRightToLeftText(t *testing.T) {
+	for _, s := range []string{
+		"\U0001F468\u200D\U0001F469\u200D\U0001F467 \u2764\uFE0F \U0001F44D\U0001F3FD \U0001F1E7\U0001F1F7", // family, heart, skin tone, flag
+		"\U0001F3F4\U000E0067\U000E0062\U000E0065\U000E006E\U000E0067\U000E007F",                            // flags of England,
+		"\U0001F3F4\U000E0067\U000E0062\U000E0073\U000E0063\U000E0074\U000E007F",                            // Scotland
+		"\U0001F3F4\U000E0067\U000E0062\U000E0077\U000E006C\U000E0073\U000E007F",                            // and Wales
+		"\u05E9\u05DC\u05D5\u05DD (ABC)\u200F, \u0645\u0631\u062D\u0628\u0627 123\u200E",                    // Hebrew and Arabic with their marks
+		"\u0645\u06CC\u200C\u062E\u0648\u0627\u0647\u0645",                                                  // Persian with a non-joiner
+	} {
+		d := valid()
+		d.Subject, d.Text, d.HTML = s, s, "<p>"+s+"</p>"
+		d.Attachments = []Attachment{{Filename: s + ".txt", ContentBase64: "YQ=="}}
+		m, err := builder().Build(d)
+		if err != nil {
+			t.Errorf("%q: %v", s, err)
+		} else if m.Preview.Text != s || m.Preview.Subject != s {
+			t.Errorf("%q changed to %q", s, m.Preview.Text)
+		}
+	}
+}
+
 func TestRejects(t *testing.T) {
 	att := func(a Attachment) func(*Draft) { return func(d *Draft) { d.Attachments = []Attachment{a} } }
 	cases := map[string]struct {
@@ -237,6 +260,7 @@ func TestRejects(t *testing.T) {
 		"subject unicode newline":    {func(d *Draft) { d.Subject = "Hi\u2028Bcc: x@example.com" }, "subject"},
 		"subject NUL":                {func(d *Draft) { d.Subject = "Hi\x00" }, "subject"},
 		"subject bidi override":      {func(d *Draft) { d.Subject = "Hi \u202Eevil" }, "subject"},
+		"subject invisible ASCII":    {func(d *Draft) { d.Subject = "Hi\U000E0070\U000E0077" }, "subject"},
 		"subject invalid UTF-8":      {func(d *Draft) { d.Subject = "Hi \xff" }, "subject"},
 		"subject empty":              {func(d *Draft) { d.Subject = "  " }, "subject"},
 		"subject too long":           {func(d *Draft) { d.Subject = strings.Repeat("a", 501) }, "subject"},
@@ -256,23 +280,30 @@ func TestRejects(t *testing.T) {
 			d.Cc = []string{"1@example.com", "2@example.com", "3@example.com"}
 			d.Bcc = []string{"4@example.com", "5@example.com"}
 		}, "at most 5"},
-		"no text":                  {func(d *Draft) { d.Text = "" }, "text"},
-		"NUL in the text":          {func(d *Draft) { d.Text = "a\x00b" }, "text"},
-		"escape code in the HTML":  {func(d *Draft) { d.HTML = "a\x1b[2J" }, "html"},
-		"file name injection":      {att(Attachment{Filename: "a\r\nX: y", ContentBase64: "YQ=="}), "attachments[0]"},
-		"file name with a path":    {att(Attachment{Filename: "../a", ContentBase64: "YQ=="}), "attachments[0]"},
-		"file name with backslash": {att(Attachment{Filename: `c:\a`, ContentBase64: "YQ=="}), "attachments[0]"},
-		"file name bidi override":  {att(Attachment{Filename: "a\u202Efdp.exe", ContentBase64: "YQ=="}), "attachments[0]"},
-		"file name encoded word":   {att(Attachment{Filename: "=?utf-8?q?evil=2Eexe?=.txt", ContentBase64: "YQ=="}), "attachments[0]"},
-		"no file name":             {att(Attachment{ContentBase64: "YQ=="}), "attachments[0]"},
-		"long file name":           {att(Attachment{Filename: strings.Repeat("a", 256), ContentBase64: "YQ=="}), "attachments[0]"},
-		"type injection":           {att(Attachment{Filename: "a", ContentType: "text/plain\r\nX: y", ContentBase64: "YQ=="}), "attachments[0]"},
-		"type without subtype":     {att(Attachment{Filename: "a", ContentType: "text", ContentBase64: "YQ=="}), "attachments[0]"},
-		"type is multipart":        {att(Attachment{Filename: "a", ContentType: "multipart/mixed; boundary=x", ContentBase64: "YQ=="}), "attachments[0]"},
-		"type is a message":        {att(Attachment{Filename: "a", ContentType: "message/rfc822", ContentBase64: "YQ=="}), "attachments[0]"},
-		"type renames the file":    {att(Attachment{Filename: "a", ContentType: "text/plain; name=b.exe", ContentBase64: "YQ=="}), "attachments[0]"},
-		"bad base64":               {att(Attachment{Filename: "a", ContentBase64: "not base64!"}), "attachments[0]"},
-		"message too large":        {att(Attachment{Filename: "a", ContentBase64: b64(strings.Repeat("a", 1<<20))}), "limit"},
+		"no text":                        {func(d *Draft) { d.Text = "" }, "text"},
+		"NUL in the text":                {func(d *Draft) { d.Text = "a\x00b" }, "text"},
+		"escape code in the HTML":        {func(d *Draft) { d.HTML = "a\x1b[2J" }, "html"},
+		"direction override in the text": {func(d *Draft) { d.Text = "a \u202Eb" }, "text"},
+		"direction isolate in the text":  {func(d *Draft) { d.Text = "a \u2066b" }, "text"},
+		"direction override in the HTML": {func(d *Draft) { d.HTML = "a \u202Db" }, "html"},
+		"invisible ASCII in the text":    {func(d *Draft) { d.Text = "a\U000E0070\U000E0077" }, "text"},
+		"invisible ASCII in the HTML":    {func(d *Draft) { d.HTML = "a\U000E0001" }, "html"},
+		"invisible ASCII after a flag":   {func(d *Draft) { d.Text = "\U0001F3F4\U000E0070\U000E0077\U000E007F" }, "text"},
+		"file name invisible ASCII":      {att(Attachment{Filename: "a\U000E0070.txt", ContentBase64: "YQ=="}), "attachments[0]"},
+		"file name injection":            {att(Attachment{Filename: "a\r\nX: y", ContentBase64: "YQ=="}), "attachments[0]"},
+		"file name with a path":          {att(Attachment{Filename: "../a", ContentBase64: "YQ=="}), "attachments[0]"},
+		"file name with backslash":       {att(Attachment{Filename: `c:\a`, ContentBase64: "YQ=="}), "attachments[0]"},
+		"file name bidi override":        {att(Attachment{Filename: "a\u202Efdp.exe", ContentBase64: "YQ=="}), "attachments[0]"},
+		"file name encoded word":         {att(Attachment{Filename: "=?utf-8?q?evil=2Eexe?=.txt", ContentBase64: "YQ=="}), "attachments[0]"},
+		"no file name":                   {att(Attachment{ContentBase64: "YQ=="}), "attachments[0]"},
+		"long file name":                 {att(Attachment{Filename: strings.Repeat("a", 256), ContentBase64: "YQ=="}), "attachments[0]"},
+		"type injection":                 {att(Attachment{Filename: "a", ContentType: "text/plain\r\nX: y", ContentBase64: "YQ=="}), "attachments[0]"},
+		"type without subtype":           {att(Attachment{Filename: "a", ContentType: "text", ContentBase64: "YQ=="}), "attachments[0]"},
+		"type is multipart":              {att(Attachment{Filename: "a", ContentType: "multipart/mixed; boundary=x", ContentBase64: "YQ=="}), "attachments[0]"},
+		"type is a message":              {att(Attachment{Filename: "a", ContentType: "message/rfc822", ContentBase64: "YQ=="}), "attachments[0]"},
+		"type renames the file":          {att(Attachment{Filename: "a", ContentType: "text/plain; name=b.exe", ContentBase64: "YQ=="}), "attachments[0]"},
+		"bad base64":                     {att(Attachment{Filename: "a", ContentBase64: "not base64!"}), "attachments[0]"},
+		"message too large":              {att(Attachment{Filename: "a", ContentBase64: b64(strings.Repeat("a", 1<<20))}), "limit"},
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {

@@ -37,12 +37,15 @@ const searchDescription = "Search the user's email and list the matching convers
 	"from:ana and (tag:inbox or date:today) and not tag:spam; * (everything). Write not tag:x, because -tag:x does not work. " +
 	"For more results, call it again with the same query and the next_cursor of the answer. " + untrusted
 
+const htmlHint = "Some senders put the real content only in the HTML version: if html_version_available is true and the text looks empty of content, " +
+	"such as a notice that the mail program does not support HTML, read the message with read_email and html_version set to true. "
+
 const threadDescription = "Read a conversation found by search_email: its messages in order of date, with sender, recipients, date, subject, text and list of attachments. " +
 	"It changes nothing, and the content of attachments is not available. If the answer has next_cursor, call it again with the same thread_id and that cursor for the messages that did not fit. " +
-	"If a message has next_text_offset, its text was cut: read the rest with read_email. " + untrusted
+	"If a message has next_text_offset, its text was cut: read the rest with read_email. " + htmlHint + untrusted
 
 const emailDescription = "Read a single message by its message_id: sender, recipients, date, subject, text and list of attachments. " +
-	"It changes nothing, and the content of attachments is not available. If the answer has next_text_offset, the text was cut: call it again with that text_offset for the rest. " + untrusted
+	"It changes nothing, and the content of attachments is not available. If the answer has next_text_offset, the text was cut: call it again with that text_offset for the rest. " + htmlHint + untrusted
 
 type searchInput struct {
 	Query  string `json:"query" jsonschema:"Search in the notmuch syntax, on a single line."`
@@ -78,25 +81,27 @@ type threadOutput struct {
 
 type emailInput struct {
 	MessageID  string `json:"message_id" jsonschema:"The message_id returned by read_thread."`
-	TextOffset int    `json:"text_offset,omitempty" jsonschema:"next_text_offset of the previous part of the same message."`
+	TextOffset int    `json:"text_offset,omitempty" jsonschema:"next_text_offset of the previous part of the same message, with the same html_version."`
+	HTML       bool   `json:"html_version,omitempty" jsonschema:"Read the HTML version, converted to text, instead of the plain text version. A message without one is read as usual."`
 }
 
 type messageOutput struct {
-	MessageID          string             `json:"message_id"`
-	Error              string             `json:"error,omitempty" jsonschema:"Why this message could not be read. The other fields are then empty."`
-	From               string             `json:"from,omitempty"`
-	To                 string             `json:"to,omitempty"`
-	Cc                 string             `json:"cc,omitempty"`
-	Bcc                string             `json:"bcc,omitempty"`
-	Date               string             `json:"date,omitempty" jsonschema:"In UTC. Absent when the message has none."`
-	Subject            string             `json:"subject,omitempty"`
-	Text               string             `json:"text"`
-	TextSource         string             `json:"text_source,omitempty" jsonschema:"plain, or html when the text was converted from HTML."`
-	TextTruncated      bool               `json:"text_truncated,omitempty" jsonschema:"The text goes on after this part."`
-	NextTextOffset     int                `json:"next_text_offset,omitempty" jsonschema:"Pass this to read_email as text_offset for the rest of the text."`
-	Attachments        []attachmentOutput `json:"attachments"`
-	AttachmentsOmitted int                `json:"attachments_omitted,omitempty" jsonschema:"Attachments that are not in the list."`
-	Shortened          []string           `json:"shortened,omitempty" jsonschema:"Fields, other than the text, that were too long and were cut."`
+	MessageID            string             `json:"message_id"`
+	Error                string             `json:"error,omitempty" jsonschema:"Why this message could not be read. The other fields are then empty."`
+	From                 string             `json:"from,omitempty"`
+	To                   string             `json:"to,omitempty"`
+	Cc                   string             `json:"cc,omitempty"`
+	Bcc                  string             `json:"bcc,omitempty"`
+	Date                 string             `json:"date,omitempty" jsonschema:"In UTC. Absent when the message has none."`
+	Subject              string             `json:"subject,omitempty"`
+	Text                 string             `json:"text"`
+	TextSource           string             `json:"text_source,omitempty" jsonschema:"plain, or html when the text was converted from HTML."`
+	HTMLVersionAvailable bool               `json:"html_version_available,omitempty" jsonschema:"The message also has an HTML version, which may say more than this text. Read it with read_email and html_version."`
+	TextTruncated        bool               `json:"text_truncated,omitempty" jsonschema:"The text goes on after this part."`
+	NextTextOffset       int                `json:"next_text_offset,omitempty" jsonschema:"Pass this to read_email as text_offset for the rest of the text."`
+	Attachments          []attachmentOutput `json:"attachments"`
+	AttachmentsOmitted   int                `json:"attachments_omitted,omitempty" jsonschema:"Attachments that are not in the list."`
+	Shortened            []string           `json:"shortened,omitempty" jsonschema:"Fields, other than the text, that were too long and were cut."`
 }
 
 type attachmentOutput struct {
@@ -239,7 +244,7 @@ func (s *Server) readThread(ctx context.Context, in threadInput) (threadOutput, 
 	for i, id := range ids[first:] {
 		var m messageOutput
 		if len(out.Messages) < maxMessages {
-			m, err = s.message(ctx, id, 0)
+			m, err = s.message(ctx, id, 0, false)
 		}
 		if errors.Is(err, nm.ErrFileGone) || errors.Is(err, nm.ErrNotFound) || errors.Is(err, nm.ErrTooBig) {
 			// One message that cannot be read must not hide the others.
@@ -267,17 +272,17 @@ func (s *Server) readEmail(ctx context.Context, in emailInput) (messageOutput, i
 	if in.TextOffset < 0 {
 		return messageOutput{}, 0, inputError("text_offset must be a next_text_offset")
 	}
-	m, err := s.message(ctx, in.MessageID, in.TextOffset)
+	m, err := s.message(ctx, in.MessageID, in.TextOffset, in.HTML)
 	return m, 1, err
 }
 
 // message reads a message, with its text from the given character on.
-func (s *Server) message(ctx context.Context, id string, offset int) (messageOutput, error) {
+func (s *Server) message(ctx context.Context, id string, offset int, html bool) (messageOutput, error) {
 	raw, err := s.index.ShowMessage(ctx, id)
 	if err != nil {
 		return messageOutput{}, err
 	}
-	view := mail.Analyze(raw.Body)
+	view := mail.Analyze(raw.Body, html)
 	out := messageOutput{MessageID: mail.CleanLine(raw.ID), Date: date(raw.Timestamp), Attachments: []attachmentOutput{}}
 	for _, f := range []struct {
 		name, header string
@@ -307,6 +312,7 @@ func (s *Server) message(ctx context.Context, id string, offset int) (messageOut
 		return messageOutput{}, inputError("text_offset is past the end of the text")
 	}
 	out.TextTruncated = out.NextTextOffset > 0
+	out.HTMLVersionAvailable = view.HTMLAvailable
 	if text != "" {
 		out.TextSource = "plain"
 		if view.FromHTML {
