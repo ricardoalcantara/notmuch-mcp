@@ -1,5 +1,6 @@
-// Package draft keeps prepared emails in memory until they are sent once or
-// expire, and limits how many are sent per hour.
+// Package draft keeps what was prepared (an email to send, or a list of emails
+// to move to the trash) in memory until it is used once or expires, and limits
+// how much is used per hour.
 package draft
 
 import (
@@ -7,8 +8,6 @@ import (
 	"errors"
 	"sync"
 	"time"
-
-	"github.com/ricardoalcantara/notmuch-mcp/internal/message"
 )
 
 var (
@@ -40,59 +39,62 @@ const (
 // Options configures a Store.
 type Options struct {
 	TTL             time.Duration
-	MaxSendsPerHour int
+	MaxPerHour      int // units taken in any hour
 	MaxPending      int
 	MaxPendingBytes int
 	Now             func() time.Time
 }
 
-type entry struct {
-	msg     *message.Message // nil once used or expired
+type entry[T any] struct {
+	value   *T // nil once used or expired
+	bytes   int
+	units   int
 	expires time.Time
 	used    bool
 	outcome string
 }
 
 // Store is safe for concurrent use.
-type Store struct {
+type Store[T any] struct {
 	opts Options
 
 	mu           sync.Mutex
-	entries      map[string]*entry
+	entries      map[string]*entry[T]
 	pending      int
 	pendingBytes int
-	sends        []time.Time
+	taken        []time.Time // one per unit
 }
 
 // New returns an empty store.
-func New(opts Options) *Store {
-	return &Store{opts: opts, entries: map[string]*entry{}}
+func New[T any](opts Options) *Store[T] {
+	return &Store[T]{opts: opts, entries: map[string]*entry[T]{}}
 }
 
 // now drops the monotonic reading: it stops while the machine is suspended,
 // which would keep an id valid for longer than promised.
-func (s *Store) now() time.Time { return s.opts.Now().Round(0) }
+func (s *Store[T]) now() time.Time { return s.opts.Now().Round(0) }
 
-// Add stores m and returns its single-use id.
-func (s *Store) Add(m *message.Message) (id string, expires time.Time, err error) {
+// Add stores v and returns its single-use id. Bytes is what it takes in memory,
+// and units what it takes from the hourly limit once it is used.
+func (s *Store[T]) Add(v *T, bytes, units int) (id string, expires time.Time, err error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	now := s.now()
 	s.sweep(now)
-	if s.pending >= s.opts.MaxPending || s.pendingBytes+len(m.Raw) > s.opts.MaxPendingBytes {
+	if s.pending >= s.opts.MaxPending || s.pendingBytes+bytes > s.opts.MaxPendingBytes {
 		return "", time.Time{}, ErrTooManyPending
 	}
 	id, expires = rand.Text(), now.Add(s.opts.TTL)
-	s.entries[id] = &entry{msg: m, expires: expires}
+	s.entries[id] = &entry[T]{value: v, bytes: bytes, units: units, expires: expires}
 	s.pending++
-	s.pendingBytes += len(m.Raw)
+	s.pendingBytes += bytes
 	return id, expires, nil
 }
 
-// Take returns the message for id and invalidates the id, so that only one
-// caller can ever send it. Every take counts towards the hourly limit, whatever
-// the sending attempt leads to.
-func (s *Store) Take(id string) (*message.Message, error) {
+// Take returns what was stored under id and invalidates the id, so that only
+// one caller can ever use it. Every take counts towards the hourly limit,
+// whatever the attempt leads to.
+func (s *Store[T]) Take(id string) (*T, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	now := s.now()
@@ -103,20 +105,22 @@ func (s *Store) Take(id string) (*message.Message, error) {
 		return nil, ErrNotFound
 	case e.used:
 		return nil, &UsedError{e.outcome}
-	case e.msg == nil:
+	case e.value == nil:
 		return nil, ErrExpired
-	case len(s.sends) >= s.opts.MaxSendsPerHour:
+	case len(s.taken)+e.units > s.opts.MaxPerHour:
 		return nil, ErrRateLimited
 	}
-	m := e.msg
+	v := e.value
 	s.release(e)
 	e.used = true
-	s.sends = append(s.sends, now)
-	return m, nil
+	for range e.units {
+		s.taken = append(s.taken, now)
+	}
+	return v, nil
 }
 
 // Finish records how the attempt for a taken id ended.
-func (s *Store) Finish(id, outcome string) {
+func (s *Store[T]) Finish(id, outcome string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if e, ok := s.entries[id]; ok {
@@ -126,32 +130,32 @@ func (s *Store) Finish(id, outcome string) {
 
 // Sweep drops the content of expired drafts. It also happens on every call; it
 // is exported so that an idle server does not hold on to them.
-func (s *Store) Sweep() {
+func (s *Store[T]) Sweep() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.sweep(s.now())
 }
 
-func (s *Store) sweep(now time.Time) {
+func (s *Store[T]) sweep(now time.Time) {
 	for id, e := range s.entries {
-		if e.msg != nil && !now.Before(e.expires) {
+		if e.value != nil && !now.Before(e.expires) {
 			s.release(e)
 		}
 		if !now.Before(e.expires.Add(rememberFor)) {
 			delete(s.entries, id)
 		}
 	}
-	recent := s.sends[:0]
-	for _, t := range s.sends {
+	recent := s.taken[:0]
+	for _, t := range s.taken {
 		if now.Sub(t) < rateWindow {
 			recent = append(recent, t)
 		}
 	}
-	s.sends = recent
+	s.taken = recent
 }
 
-func (s *Store) release(e *entry) {
+func (s *Store[T]) release(e *entry[T]) {
 	s.pending--
-	s.pendingBytes -= len(e.msg.Raw)
-	e.msg = nil
+	s.pendingBytes -= e.bytes
+	e.value = nil
 }

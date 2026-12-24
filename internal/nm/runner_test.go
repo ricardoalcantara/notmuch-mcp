@@ -9,6 +9,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/ricardoalcantara/notmuch-mcp/internal/nmtest"
 )
 
 // fakeBin writes a shell script standing in for notmuch. The script can keep
@@ -17,10 +19,7 @@ func fakeBin(t *testing.T, body string) (bin, dir string) {
 	t.Helper()
 	dir = t.TempDir()
 	bin = filepath.Join(dir, "notmuch")
-	script := "#!/bin/sh\nDIR=" + dir + "\n" + body + "\n"
-	if err := os.WriteFile(bin, []byte(script), 0o755); err != nil {
-		t.Fatal(err)
-	}
+	nmtest.WriteScript(t, bin, "#!/bin/sh\nDIR="+dir+"\n"+body+"\n")
 	return bin, dir
 }
 

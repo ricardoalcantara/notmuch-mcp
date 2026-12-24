@@ -3,7 +3,9 @@
 package config
 
 import (
+	"bytes"
 	"crypto/x509"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
@@ -16,24 +18,32 @@ import (
 	"time"
 
 	"github.com/ricardoalcantara/notmuch-mcp/internal/message"
+	"github.com/ricardoalcantara/notmuch-mcp/internal/trash"
 )
 
 const minTokenLength = 32
 
-// Reading and sending are independent. Setting any variable of a group turns it
-// on, and then the group must be complete: half a configuration is an error,
-// never a tool that is silently missing.
+// Setting any variable of a group turns it on, and then the group must be
+// complete: half a configuration is an error, never a tool that is silently
+// missing. Reading and sending are independent, and the trash needs reading.
 var (
 	sendVariables = []string{"SMTP_HOST", "SMTP_PORT", "SMTP_TLS", "SMTP_CA_FILE", "SMTP_TLS_SKIP_HOSTNAME_CHECK",
 		"SMTP_USERNAME_FILE", "SMTP_PASSWORD_FILE", "SMTP_TIMEOUT_SECONDS", "MAIL_FROM", "MAIL_FROM_NAME",
 		"MAX_MESSAGE_BYTES", "MAX_RECIPIENTS", "MAX_SENDS_PER_HOUR", "MAX_PENDING_DRAFTS"}
-	readVariables = []string{"NOTMUCH_CONFIG", "NOTMUCH_TIMEOUT_SECONDS", "NOTMUCH_MAX_PROCESSES", "MAX_TEXT_CHARS"}
+	readVariables  = []string{"NOTMUCH_CONFIG", "NOTMUCH_TIMEOUT_SECONDS", "NOTMUCH_MAX_PROCESSES", "MAX_TEXT_CHARS"}
+	trashVariables = []string{"IMAP_ACCOUNTS_FILE", "IMAP_TIMEOUT_SECONDS", "MAX_TRASH_PER_REQUEST", "MAX_TRASH_PER_HOUR"}
 )
 
 // Config is a validated configuration.
 type Config struct {
 	Read bool // offer the tools that search and read; the notmuch settings are valid
 	Send bool // offer the tools that send; the SMTP settings are valid
+
+	Trash              bool // offer the tools that move email to the trash; implies Read
+	Accounts           []trash.Account
+	IMAPTimeout        time.Duration
+	MaxTrashPerRequest int
+	MaxTrashPerHour    int
 
 	NotmuchBin          string // absolute path
 	NotmuchConfig       string // absolute path
@@ -124,8 +134,9 @@ func (l *loader) boolean(name string) bool {
 
 // secret reads the file that the variable points to, without its final line
 // break. Errors never include the content.
-func (l *loader) secret(name string) string {
-	path := l.getenv(name)
+func (l *loader) secret(name string) string { return l.secretFile(name, l.getenv(name)) }
+
+func (l *loader) secretFile(name, path string) string {
 	if path == "" {
 		return ""
 	}
@@ -185,6 +196,13 @@ func Load(getenv func(string) string) (*Config, error) {
 		c.Send = true
 		l.send(c, name)
 	}
+	if name := l.firstSet(trashVariables); name != "" {
+		c.Trash = true
+		if !c.Read {
+			l.fail("NOTMUCH_CONFIG is required, because %s is set: emails are found in the index before they are moved to the trash", name)
+		}
+		l.trash(c, name)
+	}
 	if !c.Read && !c.Send {
 		l.fail("there is nothing to do: set NOTMUCH_CONFIG to read email, SMTP_HOST and the other SMTP variables to send it, or both")
 	}
@@ -217,6 +235,113 @@ func (l *loader) read(c *Config, because string) {
 	}
 }
 
+func (l *loader) authorities(name, path string) *x509.CertPool {
+	pool := x509.NewCertPool()
+	if data, err := os.ReadFile(path); err != nil {
+		l.fail("%s: %w", name, err)
+	} else if !pool.AppendCertsFromPEM(data) {
+		l.fail("%s has no valid PEM certificate", name)
+	}
+	return pool
+}
+
+// account is an entry of IMAP_ACCOUNTS_FILE.
+type account struct {
+	Name          string `json:"name"`
+	Maildir       string `json:"maildir"`
+	Host          string `json:"host"`
+	Port          int    `json:"port"`
+	TLS           string `json:"tls"`
+	CAFile        string `json:"ca_file"`
+	SkipHostname  bool   `json:"tls_skip_hostname_check"`
+	UsernameFile  string `json:"username_file"`
+	PasswordFile  string `json:"password_file"`
+	TrashOverride string `json:"trash"`
+}
+
+func (l *loader) trash(c *Config, because string) {
+	c.IMAPTimeout = time.Duration(l.number("IMAP_TIMEOUT_SECONDS", 60, 1, 600)) * time.Second
+	c.MaxTrashPerRequest = l.number("MAX_TRASH_PER_REQUEST", 50, 1, 500)
+	c.MaxTrashPerHour = l.number("MAX_TRASH_PER_HOUR", 200, 1, 10000)
+	if c.MaxTrashPerRequest > c.MaxTrashPerHour {
+		l.fail("MAX_TRASH_PER_REQUEST must not be larger than MAX_TRASH_PER_HOUR")
+	}
+	path := l.getenv("IMAP_ACCOUNTS_FILE")
+	if path == "" {
+		l.fail("IMAP_ACCOUNTS_FILE is required, because %s is set", because)
+		return
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		l.fail("IMAP_ACCOUNTS_FILE: %w", err)
+		return
+	}
+	var file struct {
+		Accounts []account `json:"accounts"`
+	}
+	d := json.NewDecoder(bytes.NewReader(data))
+	d.DisallowUnknownFields() // a misspelled setting must not be ignored
+	if err := d.Decode(&file); err != nil {
+		l.fail("IMAP_ACCOUNTS_FILE is not valid: %w", err)
+		return
+	}
+	if d.More() {
+		l.fail("IMAP_ACCOUNTS_FILE has something after the accounts")
+	}
+	if len(file.Accounts) == 0 {
+		l.fail("IMAP_ACCOUNTS_FILE has no accounts")
+	}
+	for i, a := range file.Accounts {
+		c.Accounts = append(c.Accounts, l.account(fmt.Sprintf("IMAP_ACCOUNTS_FILE: accounts[%d]", i), a, c.Accounts))
+	}
+}
+
+func (l *loader) account(where string, a account, others []trash.Account) trash.Account {
+	out := trash.Account{Name: a.Name, Dir: filepath.Clean(a.Maildir), Host: a.Host, Port: a.Port, SkipHostnameCheck: a.SkipHostname,
+		Username: l.secretFile(where+".username_file", a.UsernameFile), Password: l.secretFile(where+".password_file", a.PasswordFile), Trash: a.TrashOverride}
+	if a.Name == "" || len(a.Name) > 100 || message.ValidateHeaderText(a.Name) != nil {
+		l.fail("%s.name must be a short line of text", where)
+	}
+	if !filepath.IsAbs(a.Maildir) {
+		l.fail("%s.maildir must be the absolute path of the account's folder", where)
+	} else if info, err := os.Stat(a.Maildir); err != nil {
+		l.fail("%s.maildir: %w", where, err)
+	} else if !info.IsDir() {
+		l.fail("%s.maildir must be a folder", where)
+	}
+	for _, o := range others {
+		if o.Name == a.Name {
+			l.fail("%s.name is already the name of another account", where)
+		}
+		// An email must belong to a single account.
+		if strings.HasPrefix(out.Dir+"/", o.Dir+"/") || strings.HasPrefix(o.Dir+"/", out.Dir+"/") {
+			l.fail("%s.maildir overlaps the one of another account", where)
+		}
+	}
+	if a.Host == "" {
+		l.fail("%s.host is required", where)
+	}
+	if a.Port < 1 || a.Port > 65535 {
+		l.fail("%s.port must be a number from 1 to 65535", where)
+	}
+	switch a.TLS {
+	case "tls":
+		out.ImplicitTLS = true
+	case "starttls":
+	default:
+		l.fail("%s.tls must be tls or starttls; unencrypted IMAP is not supported", where)
+	}
+	if a.CAFile != "" {
+		out.RootCAs = l.authorities(where+".ca_file", a.CAFile)
+	} else if a.SkipHostname {
+		l.fail("%s.tls_skip_hostname_check requires ca_file", where)
+	}
+	if a.UsernameFile == "" || a.PasswordFile == "" {
+		l.fail("%s needs username_file and password_file", where)
+	}
+	return out
+}
+
 func (l *loader) send(c *Config, because string) {
 	c.SMTPHost = l.getenv("SMTP_HOST")
 	c.SMTPPort = l.number("SMTP_PORT", 0, 1, 65535)
@@ -241,12 +366,7 @@ func (l *loader) send(c *Config, because string) {
 		l.fail("SMTP_TLS must be tls or starttls; unencrypted SMTP is not supported")
 	}
 	if path := l.getenv("SMTP_CA_FILE"); path != "" {
-		c.RootCAs = x509.NewCertPool()
-		if data, err := os.ReadFile(path); err != nil {
-			l.fail("SMTP_CA_FILE: %w", err)
-		} else if !c.RootCAs.AppendCertsFromPEM(data) {
-			l.fail("SMTP_CA_FILE has no valid PEM certificate")
-		}
+		c.RootCAs = l.authorities("SMTP_CA_FILE", path)
 	} else if c.SkipHostnameCheck {
 		// Any certificate issued to anyone by a public authority would pass.
 		l.fail("SMTP_TLS_SKIP_HOSTNAME_CHECK requires SMTP_CA_FILE")

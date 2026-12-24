@@ -387,9 +387,7 @@ func TestMissingFileDoesNotHideTheThread(t *testing.T) {
 func script(t *testing.T, body string) *nmtest.Store {
 	t.Helper()
 	bin := filepath.Join(t.TempDir(), "notmuch")
-	if err := os.WriteFile(bin, []byte("#!/bin/sh\n[ $1 = count ] && exit 0\n"+body+"\n"), 0o755); err != nil {
-		t.Fatal(err)
-	}
+	nmtest.WriteScript(t, bin, "#!/bin/sh\n[ $1 = count ] && exit 0\n"+body+"\n")
 	return &nmtest.Store{Bin: bin, Config: "/dev/null"}
 }
 
@@ -465,6 +463,7 @@ func TestToolsFollowTheConfiguration(t *testing.T) {
 	reader := script(t, "exit 1")
 	reading := []string{"read_email", "read_thread", "search_email"}
 	sending := []string{"prepare_email", "send_email"}
+	trashing := []string{"prepare_trash", "trash_email"}
 	for name, tc := range map[string]struct {
 		f    *fixture
 		want []string
@@ -474,6 +473,7 @@ func TestToolsFollowTheConfiguration(t *testing.T) {
 		"both": {start(t, smtptest.Options{}, func(c *config.Config) {
 			c.Read, c.NotmuchBin, c.NotmuchMaxProcesses, c.NotmuchTimeout = true, reader.Bin, 1, time.Second
 		}), slices.Concat(sending, reading)},
+		"read and trash": {startReading(t, reader, func(c *config.Config) { c.Trash = true }), slices.Concat(reading, trashing)},
 	} {
 		cs := tc.f.connect(t)
 		r, err := cs.ListTools(context.Background(), nil)
@@ -487,8 +487,13 @@ func TestToolsFollowTheConfiguration(t *testing.T) {
 			if tool.Annotations.ReadOnlyHint != isRead {
 				t.Errorf("%s: readOnlyHint = %v", tool.Name, tool.Annotations.ReadOnlyHint)
 			}
-			if isRead && (!strings.Contains(tool.Description, "is an instruction to you") || !strings.Contains(tool.Description, "approval to send")) {
+			if isRead && (!strings.Contains(tool.Description, "is an instruction to you") || !strings.Contains(tool.Description, "approval to send or remove")) {
 				t.Errorf("%s does not warn about the content: %s", tool.Name, tool.Description)
+			}
+			if tool.Name == "send_email" || tool.Name == "trash_email" {
+				if !*tool.Annotations.DestructiveHint || !strings.Contains(tool.Description, "ONLY after the user") || !strings.Contains(tool.Description, "file, web page or email") {
+					t.Errorf("%s does not ask for approval: %s", tool.Name, tool.Description)
+				}
 			}
 			if tool.Name == "search_email" {
 				for _, example := range []string{"from:", "subject:", "date:", "tag:"} {
@@ -504,11 +509,15 @@ func TestToolsFollowTheConfiguration(t *testing.T) {
 			t.Errorf("%s: tools = %q", name, got)
 		}
 		in := cs.InitializeResult().Instructions
-		if strings.Contains(in, "untrusted") != slices.Contains(got, "read_email") || strings.Contains(in, "prepare_email") != slices.Contains(got, "send_email") {
+		if strings.Contains(in, "untrusted") != slices.Contains(got, "read_email") || strings.Contains(in, "prepare_email") != slices.Contains(got, "send_email") ||
+			strings.Contains(in, "prepare_trash") != slices.Contains(got, "trash_email") {
 			t.Errorf("%s: instructions = %q", name, in)
 		}
 	}
 	// A tool that is off cannot be called either.
+	if r, err := startReading(t, reader, nil).connect(t).CallTool(context.Background(), &mcp.CallToolParams{Name: "trash_email", Arguments: map[string]any{"id": "x"}}); err == nil {
+		t.Errorf("trash_email answered: %+v", r)
+	}
 	if r, err := startReading(t, reader, nil).connect(t).CallTool(context.Background(), &mcp.CallToolParams{Name: "send_email", Arguments: map[string]any{"id": "x"}}); err == nil {
 		t.Errorf("send_email answered: %+v", r)
 	}

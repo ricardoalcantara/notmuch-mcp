@@ -1,6 +1,7 @@
 // Command notmuch-mcp is an MCP server that searches and reads email in a
-// notmuch index, and sends email over SMTP in two steps: prepare a complete
-// preview, then send it after the user approves.
+// notmuch index, sends email over SMTP, and moves email to the trash over IMAP.
+// Sending and moving take two steps: prepare a complete preview, then do it
+// after the user approves.
 package main
 
 import (
@@ -73,7 +74,7 @@ func serve() error {
 	}
 	failed := make(chan error, 1)
 	go func() { failed <- srv.ListenAndServe() }()
-	log.Info("listening", "address", cfg.ListenAddress(), "version", version, "read", cfg.Read, "send", cfg.Send)
+	log.Info("listening", "address", cfg.ListenAddress(), "version", version, "read", cfg.Read, "send", cfg.Send, "trash", cfg.Trash)
 	select {
 	case err := <-failed:
 		return err
@@ -82,7 +83,7 @@ func serve() error {
 
 	stop() // a second signal ends the process at once
 	log.Info("shutting down")
-	// Leave time for an email that is being sent.
+	// Leave time for an email that is being sent or moved.
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	if err := srv.Shutdown(ctx); err != nil && !errors.Is(err, http.ErrServerClosed) {

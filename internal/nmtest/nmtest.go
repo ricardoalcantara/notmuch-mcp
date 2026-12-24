@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -60,6 +61,18 @@ func NewMaildir(t testing.TB) *Store {
 	return s
 }
 
+// WriteScript writes a program. A process that another test starts at the same
+// time would inherit the open file, and running it would then fail with "text
+// file busy", so no process starts meanwhile.
+func WriteScript(t testing.TB, path, content string) {
+	t.Helper()
+	syscall.ForkLock.RLock()
+	defer syscall.ForkLock.RUnlock()
+	if err := os.WriteFile(path, []byte(content), 0o755); err != nil {
+		t.Fatal(err)
+	}
+}
+
 // Configure writes the configuration, hiding messages with the excluded tags.
 func (s *Store) Configure(excludeTags string) {
 	s.t.Helper()
@@ -70,10 +83,20 @@ func (s *Store) Configure(excludeTags string) {
 }
 
 // Add writes a message as is and returns its path.
-func (s *Store) Add(raw string) string {
+func (s *Store) Add(raw string) string { return s.AddTo("", raw) }
+
+// AddTo writes a message as is in a folder, such as account/INBOX, and returns
+// its path.
+func (s *Store) AddTo(folder, raw string) string {
 	s.t.Helper()
 	s.n++
-	path := filepath.Join(s.Dir, "cur", fmt.Sprintf("%06d.fixture:2,S", s.n))
+	dir := filepath.Join(s.Dir, folder)
+	for _, sub := range []string{"cur", "new", "tmp"} {
+		if err := os.MkdirAll(filepath.Join(dir, sub), 0o755); err != nil {
+			s.t.Fatal(err)
+		}
+	}
+	path := filepath.Join(dir, "cur", fmt.Sprintf("%06d.fixture:2,S", s.n))
 	if err := os.WriteFile(path, []byte(raw), 0o644); err != nil {
 		s.t.Fatal(err)
 	}

@@ -22,6 +22,7 @@ import (
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
+	"github.com/ricardoalcantara/notmuch-mcp/internal/imaptest"
 	"github.com/ricardoalcantara/notmuch-mcp/internal/nmtest"
 	"github.com/ricardoalcantara/notmuch-mcp/internal/smtptest"
 )
@@ -91,7 +92,10 @@ func TestMain(m *testing.M) {
 	os.Exit(code)
 }
 
-// mailStore returns an indexed store with one message. The image indexes it
+const billMail = "From: shop@example.com\nSubject: bill\nMessage-ID: <bill@example.com>\nDate: Mon, 02 Mar 2026 10:00:00 +0000\n\nPay.\n"
+
+// mailStore returns an indexed store with one message, and another one in the
+// folder of an account. The image indexes it
 // with its own notmuch.
 func mailStore(t *testing.T) *nmtest.Store {
 	t.Helper()
@@ -101,11 +105,13 @@ func mailStore(t *testing.T) *nmtest.Store {
 	if image == "" {
 		s := nmtest.New(t)
 		s.Write(mail)
+		s.AddTo("account/Bills", billMail)
 		s.Index()
 		return s
 	}
 	s := nmtest.NewMaildir(t)
 	s.Write(mail)
+	s.AddTo("account/Bills", billMail)
 	out, err := exec.Command("docker", "run", "--rm", "--user", fmt.Sprintf("%d:%d", os.Getuid(), os.Getgid()), "-v", s.Dir+":/mail",
 		"-e", "NOTMUCH_CONFIG=/etc/notmuch-config", "--entrypoint", "notmuch", image, "new", "--quiet").CombinedOutput()
 	if err != nil {
@@ -256,6 +262,56 @@ func TestEndToEnd(t *testing.T) {
 	}
 }
 
+// withTrash adds an account with its own server to the settings.
+func withTrash(t *testing.T, dir string, store *nmtest.Store, env map[string]string) (*imaptest.Server, map[string]string) {
+	t.Helper()
+	cert := smtptest.SelfSigned(t)
+	imap := imaptest.Start(t, imaptest.Options{Cert: cert, Caps: "MOVE UIDPLUS"})
+	imap.Folder("Trash", `\Trash`)
+	imap.Add("Bills", billMail)
+	secrets, mail := dir, store.Dir
+	if os.Getenv("E2E_IMAGE") != "" {
+		secrets, mail = "/files", "/mail"
+	}
+	accounts, err := json.Marshal(map[string]any{"accounts": []any{map[string]any{"name": "account", "maildir": mail + "/account",
+		"host": "127.0.0.1", "port": imap.Port, "tls": "tls", "ca_file": secrets + "/imap_ca.pem",
+		"username_file": secrets + "/imap_username", "password_file": secrets + "/imap_password"}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, content := range map[string]string{"imap_ca.pem": string(cert.CAPEM), "imap_username": imaptest.Username + "\n",
+		"imap_password": imaptest.Password + "\n", "accounts.json": string(accounts)} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return imap, with(env, "IMAP_ACCOUNTS_FILE", "DIR/accounts.json")
+}
+
+// Search, prepare and move to the trash.
+func TestTrashEndToEnd(t *testing.T) {
+	_, dir, env, url := setup(t)
+	store := mailStore(t)
+	imap, env := withTrash(t, dir, store, without(env, "SMTP_", "MAIL_"))
+	cs, _ := run(t, program(t, dir, store, env), url)
+	var prepared struct {
+		ID     string
+		Emails []struct{ Account, Folder, Subject, Problem string }
+	}
+	call(t, cs, "prepare_trash", map[string]any{"message_ids": []string{"bill@example.com"}}, &prepared)
+	if len(prepared.Emails) != 1 || prepared.Emails[0] != (struct{ Account, Folder, Subject, Problem string }{"account", "Bills", "bill", ""}) {
+		t.Fatalf("%+v", prepared)
+	}
+	if got := imap.Subjects("Bills"); got != "bill" {
+		t.Errorf("before the approval: %q", got)
+	}
+	var result struct{ Moved int }
+	call(t, cs, "trash_email", map[string]any{"id": prepared.ID}, &result)
+	if result.Moved != 1 || imap.Subjects("Bills") != "" || imap.Subjects("Trash") != "bill" {
+		t.Errorf("%+v, %q left, %q in the trash", result, imap.Subjects("Bills"), imap.Subjects("Trash"))
+	}
+}
+
 func without(env map[string]string, prefixes ...string) map[string]string {
 	env = maps.Clone(env)
 	maps.DeleteFunc(env, func(name, _ string) bool {
@@ -267,12 +323,15 @@ func without(env map[string]string, prefixes ...string) map[string]string {
 func TestReadingAndSendingAreIndependent(t *testing.T) {
 	_, dir, env, url := setup(t)
 	store := mailStore(t)
+	_, all := withTrash(t, dir, store, env)
 	for name, tc := range map[string]struct {
 		env  map[string]string
 		want string
 	}{
-		"only read": {without(env, "SMTP_", "MAIL_"), "read_email read_thread search_email"},
-		"only send": {without(env, "NOTMUCH_"), "prepare_email send_email"},
+		"only read":      {without(env, "SMTP_", "MAIL_"), "read_email read_thread search_email"},
+		"only send":      {without(env, "NOTMUCH_"), "prepare_email send_email"},
+		"read and trash": {without(all, "SMTP_", "MAIL_"), "prepare_trash read_email read_thread search_email trash_email"},
+		"everything":     {all, "prepare_email prepare_trash read_email read_thread search_email send_email trash_email"},
 	} {
 		cs, stop := run(t, program(t, dir, store, tc.env), url)
 		r, err := cs.ListTools(context.Background(), nil)
@@ -300,11 +359,12 @@ func TestDoesNotStart(t *testing.T) {
 		env  map[string]string
 		want string
 	}{
-		"without a token":       {without(env, "AUTH_"), "AUTH_TOKEN_FILE"},
-		"with nothing to do":    {without(env, "SMTP_", "MAIL_", "NOTMUCH_"), "nothing to do"},
-		"with half of sending":  {half, "SMTP_HOST"},
-		"without a mail index":  {env, "cannot open the notmuch index"},
-		"with a missing config": {with(env, "NOTMUCH_CONFIG", "DIR/nope"), "NOTMUCH_CONFIG"},
+		"without a token":        {without(env, "AUTH_"), "AUTH_TOKEN_FILE"},
+		"with nothing to do":     {without(env, "SMTP_", "MAIL_", "NOTMUCH_"), "nothing to do"},
+		"with half of sending":   {half, "SMTP_HOST"},
+		"with trash and no mail": {with(without(env, "NOTMUCH_"), "IMAP_ACCOUNTS_FILE", "DIR/token"), "NOTMUCH_CONFIG is required"},
+		"without a mail index":   {env, "cannot open the notmuch index"},
+		"with a missing config":  {with(env, "NOTMUCH_CONFIG", "DIR/nope"), "NOTMUCH_CONFIG"},
 	} {
 		if name == "without a mail index" {
 			if os.Getenv("E2E_IMAGE") == "" {

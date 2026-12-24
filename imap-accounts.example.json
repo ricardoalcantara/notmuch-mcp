@@ -1,0 +1,24 @@
+{
+  "accounts": [
+    {
+      "name": "personal",
+      "maildir": "/mail/personal",
+      "host": "imap.example.com",
+      "port": 993,
+      "tls": "tls",
+      "username_file": "/secrets/personal_imap_username",
+      "password_file": "/secrets/personal_imap_password"
+    },
+    {
+      "name": "bridge",
+      "maildir": "/mail/bridge",
+      "host": "127.0.0.1",
+      "port": 1143,
+      "tls": "starttls",
+      "ca_file": "/secrets/ca.pem",
+      "username_file": "/secrets/smtp_username",
+      "password_file": "/secrets/smtp_password",
+      "trash": "Trash"
+    }
+  ]
+}

@@ -287,3 +287,40 @@ func TestRealBusyIndex(t *testing.T) {
 		t.Error("no search succeeded")
 	}
 }
+
+// Two files with the same Message-ID are one message for notmuch.
+func TestRealCopies(t *testing.T) {
+	s := nmtest.New(t)
+	first := s.AddTo("one/INBOX", "From: ana@example.com\nSubject: =?utf-8?q?Ol=C3=A1?=\nMessage-ID: <same@example.com>\n\nSubject: body\n")
+	second := s.AddTo("two/A b", "From: eve@example.com\r\nSubject: other\r\nMessage-ID: <same@example.com>\r\n\r\nbody\r\n\n")
+	s.Index()
+	c := NewClient(NewCLI(s.Bin, s.Config, 1))
+	ctx := context.Background()
+	files, err := c.Files(ctx, "same@example.com")
+	if err != nil || len(files) != 2 || !slices.Contains(files, first) || !slices.Contains(files, second) {
+		t.Fatalf("%q, %v", files, err)
+	}
+	for i, f := range files {
+		subject, raw := "Olá", "From: ana@example.com\nSubject: =?utf-8?q?Ol=C3=A1?=\nMessage-ID: <same@example.com>\n"
+		if f == second {
+			subject, raw = "other", "From: eve@example.com\r\nSubject: other\r\nMessage-ID: <same@example.com>\r\n"
+		}
+		h, err := c.CopyHeaders(ctx, "same@example.com", i+1)
+		if err != nil || h["Subject"] != subject {
+			t.Errorf("%s: %v, %v", f, h, err)
+		}
+		if got, err := c.RawHeader(ctx, "same@example.com", i+1); err != nil || string(got) != raw {
+			t.Errorf("%s: %q, %v", f, got, err)
+		}
+	}
+	os.Remove(files[1])
+	if _, err := c.CopyHeaders(ctx, "same@example.com", 2); !errors.Is(err, ErrFileGone) {
+		t.Errorf("missing file: %v", err)
+	}
+	if _, err := c.RawHeader(ctx, "same@example.com", 2); !errors.Is(err, ErrFileGone) {
+		t.Errorf("missing file: %v", err)
+	}
+	if _, err := c.Files(ctx, "none@example.com"); !errors.Is(err, ErrNotFound) {
+		t.Errorf("unknown id: %v", err)
+	}
+}

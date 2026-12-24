@@ -17,6 +17,7 @@ import (
 	"unicode"
 
 	"github.com/ricardoalcantara/notmuch-mcp/internal/message"
+	"github.com/ricardoalcantara/notmuch-mcp/internal/tlsconf"
 )
 
 // Status is what is known after an attempt.
@@ -58,7 +59,7 @@ type Client struct {
 
 // Send makes a single attempt to send m.
 func (c *Client) Send(ctx context.Context, m *message.Message) Result {
-	tlsConfig, err := c.tlsConfig()
+	tlsConfig, err := tlsconf.New(c.Host, c.RootCAs, c.SkipHostnameCheck)
 	if err != nil {
 		return notSent("TLS configuration", err)
 	}
@@ -131,38 +132,6 @@ func (c *Client) Send(ctx context.Context, m *message.Message) Result {
 	slow.timeout.Store(int64(5 * time.Second))
 	client.Quit() // the message is already accepted, whatever this returns
 	return Result{Status: Accepted, Detail: "The SMTP server accepted the message. This does not mean that it was delivered."}
-}
-
-func (c *Client) tlsConfig() (*tls.Config, error) {
-	cfg := &tls.Config{ServerName: c.Host, RootCAs: c.RootCAs, MinVersion: tls.VersionTLS12}
-	if !c.SkipHostnameCheck {
-		return cfg, nil
-	}
-	if c.RootCAs == nil {
-		return nil, errors.New("the host name check can only be turned off together with a CA file")
-	}
-	// crypto/tls cannot turn off only the name check. InsecureSkipVerify turns
-	// off its whole verification, and VerifyConnection, which runs on every
-	// handshake, does the same verification again without the name.
-	cfg.InsecureSkipVerify = true
-	cfg.VerifyConnection = func(cs tls.ConnectionState) error {
-		if len(cs.PeerCertificates) == 0 {
-			return errors.New("the server sent no certificate")
-		}
-		opts := x509.VerifyOptions{
-			Roots:         c.RootCAs,
-			Intermediates: x509.NewCertPool(),
-			KeyUsages:     []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
-		}
-		for _, cert := range cs.PeerCertificates[1:] {
-			opts.Intermediates.AddCert(cert)
-		}
-		if _, err := cs.PeerCertificates[0].Verify(opts); err != nil {
-			return &tls.CertificateVerificationError{UnverifiedCertificates: cs.PeerCertificates, Err: err}
-		}
-		return nil
-	}
-	return cfg, nil
 }
 
 func (c *Client) authenticate(client *smtp.Client) error {

@@ -16,6 +16,7 @@ import (
 	"github.com/ricardoalcantara/notmuch-mcp/internal/message"
 	"github.com/ricardoalcantara/notmuch-mcp/internal/nm"
 	"github.com/ricardoalcantara/notmuch-mcp/internal/smtpclient"
+	"github.com/ricardoalcantara/notmuch-mcp/internal/trash"
 )
 
 const (
@@ -77,10 +78,12 @@ type Server struct {
 	version string
 	log     *slog.Logger
 	now     func() time.Time // replaced by tests
-	drafts  *draft.Store
+	drafts  *draft.Store[message.Message]
 	builder message.Builder
 	smtp    *smtpclient.Client
 	index   *nm.Client
+	trash   *draft.Store[trashList]
+	movers  map[string]*trash.Mover // by account
 }
 
 // New returns a server that logs events, but never content or secrets, to log.
@@ -89,13 +92,26 @@ func New(cfg *config.Config, version string, log *slog.Logger) *Server {
 	if cfg.Read {
 		s.index = nm.NewClient(nm.NewCLI(cfg.NotmuchBin, cfg.NotmuchConfig, cfg.NotmuchMaxProcesses))
 	}
+	now := func() time.Time { return s.now() }
+	if cfg.Trash {
+		s.trash = draft.New[trashList](draft.Options{
+			TTL:             draftTTL,
+			MaxPerHour:      cfg.MaxTrashPerHour,
+			MaxPending:      maxPendingTrash,
+			MaxPendingBytes: maxPendingTrashBytes,
+			Now:             now,
+		})
+		s.movers = map[string]*trash.Mover{}
+		for _, a := range cfg.Accounts {
+			s.movers[a.Name] = trash.New(a, cfg.IMAPTimeout)
+		}
+	}
 	if !cfg.Send {
 		return s
 	}
-	now := func() time.Time { return s.now() }
-	s.drafts = draft.New(draft.Options{
+	s.drafts = draft.New[message.Message](draft.Options{
 		TTL:             draftTTL,
-		MaxSendsPerHour: cfg.MaxSendsPerHour,
+		MaxPerHour:      cfg.MaxSendsPerHour,
 		MaxPending:      cfg.MaxPendingDrafts,
 		MaxPendingBytes: pendingFullMessages * cfg.MaxMessageBytes,
 		Now:             now,
@@ -116,7 +132,7 @@ func New(cfg *config.Config, version string, log *slog.Logger) *Server {
 
 // Sweep drops expired drafts every minute until ctx ends.
 func (s *Server) Sweep(ctx context.Context) {
-	if !s.cfg.Send {
+	if !s.cfg.Send && !s.cfg.Trash {
 		return
 	}
 	for {
@@ -124,7 +140,12 @@ func (s *Server) Sweep(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-time.After(time.Minute):
-			s.drafts.Sweep()
+			if s.cfg.Send {
+				s.drafts.Sweep()
+			}
+			if s.cfg.Trash {
+				s.trash.Sweep()
+			}
 		}
 	}
 }
@@ -137,13 +158,19 @@ func (s *Server) mcpServer() *mcp.Server {
 	if s.cfg.Send {
 		instructions = append(instructions, sendInstructions)
 	}
-	ms := mcp.NewServer(&mcp.Implementation{Name: "notmuch-mcp", Title: "Search, read and send email", Version: s.version},
+	if s.cfg.Trash {
+		instructions = append(instructions, trashInstructions)
+	}
+	ms := mcp.NewServer(&mcp.Implementation{Name: "notmuch-mcp", Title: "Search, read, send and trash email", Version: s.version},
 		&mcp.ServerOptions{Instructions: strings.Join(instructions, "\n\n")})
 	if s.cfg.Read {
 		s.addReadTools(ms)
 	}
 	if s.cfg.Send {
 		s.addSendTools(ms)
+	}
+	if s.cfg.Trash {
+		s.addTrashTools(ms)
 	}
 	return ms
 }
@@ -174,7 +201,7 @@ func (s *Server) prepare(_ context.Context, _ *mcp.CallToolRequest, in prepareIn
 		s.log.Info("email rejected")
 		return nil, prepareOutput{}, err
 	}
-	id, expires, err := s.drafts.Add(m)
+	id, expires, err := s.drafts.Add(m, len(m.Raw), 1)
 	if err != nil {
 		s.log.Warn("email rejected", "reason", err.Error())
 		return nil, prepareOutput{}, err

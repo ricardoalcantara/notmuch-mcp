@@ -14,16 +14,16 @@ type clock struct{ t time.Time }
 
 func (c *clock) now() time.Time { return c.t }
 
-func newStore(sends, pending int) (*Store, *clock) {
+func newStore(sends, pending int) (*Store[message.Message], *clock) {
 	c := &clock{time.Date(2030, 1, 1, 12, 0, 0, 0, time.UTC)}
-	return New(Options{TTL: 30 * time.Minute, MaxSendsPerHour: sends, MaxPending: pending, MaxPendingBytes: 100, Now: c.now}), c
+	return New[message.Message](Options{TTL: 30 * time.Minute, MaxPerHour: sends, MaxPending: pending, MaxPendingBytes: 100, Now: c.now}), c
 }
 
 func msg(n int) *message.Message { return &message.Message{Raw: make([]byte, n)} }
 
-func add(t *testing.T, s *Store) string {
+func add(t *testing.T, s *Store[message.Message]) string {
 	t.Helper()
-	id, _, err := s.Add(msg(1))
+	id, _, err := s.Add(msg(1), 1, 1)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -33,7 +33,7 @@ func add(t *testing.T, s *Store) string {
 func TestTakeOnce(t *testing.T) {
 	s, _ := newStore(10, 10)
 	m := msg(1)
-	id, _, err := s.Add(m)
+	id, _, err := s.Add(m, 1, 1)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -86,7 +86,7 @@ func TestSweepDropsContent(t *testing.T) {
 	id := add(t, s)
 	c.t = c.t.Add(time.Hour)
 	s.Sweep()
-	if s.entries[id].msg != nil || s.pending != 0 || s.pendingBytes != 0 {
+	if s.entries[id].value != nil || s.pending != 0 || s.pendingBytes != 0 {
 		t.Error("an expired draft is still in memory")
 	}
 	c.t = c.t.Add(24 * time.Hour)
@@ -121,6 +121,31 @@ func TestSendsPerHour(t *testing.T) {
 	}
 }
 
+// A list of emails counts as many times as it has emails.
+func TestUnitsPerHour(t *testing.T) {
+	s, _ := newStore(10, 10)
+	take := func(units int) error {
+		id, _, err := s.Add(msg(1), 1, units)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = s.Take(id)
+		return err
+	}
+	if err := take(7); err != nil {
+		t.Fatal(err)
+	}
+	if err := take(4); !errors.Is(err, ErrRateLimited) {
+		t.Errorf("11 of 10: %v", err)
+	}
+	if err := take(3); err != nil {
+		t.Errorf("10 of 10: %v", err)
+	}
+	if err := take(1); !errors.Is(err, ErrRateLimited) {
+		t.Errorf("11 of 10: %v", err)
+	}
+}
+
 func TestRateLimitDoesNotBurnTheID(t *testing.T) {
 	s, c := newStore(1, 10)
 	first := add(t, s)
@@ -143,17 +168,17 @@ func TestPendingLimits(t *testing.T) {
 	s, c := newStore(10, 2)
 	first := add(t, s)
 	add(t, s)
-	if _, _, err := s.Add(msg(1)); !errors.Is(err, ErrTooManyPending) {
+	if _, _, err := s.Add(msg(1), 1, 1); !errors.Is(err, ErrTooManyPending) {
 		t.Fatalf("count limit: %v", err)
 	}
 	if _, err := s.Take(first); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := s.Add(msg(100)); !errors.Is(err, ErrTooManyPending) {
+	if _, _, err := s.Add(msg(100), 100, 1); !errors.Is(err, ErrTooManyPending) {
 		t.Fatalf("byte limit: %v", err)
 	}
 	c.t = c.t.Add(time.Hour)
-	if _, _, err := s.Add(msg(100)); err != nil {
+	if _, _, err := s.Add(msg(100), 100, 1); err != nil {
 		t.Fatalf("after the old drafts expired: %v", err)
 	}
 }

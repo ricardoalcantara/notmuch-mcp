@@ -2,6 +2,7 @@ package config
 
 import (
 	"cmp"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -207,5 +208,111 @@ func TestRejectsBadReading(t *testing.T) {
 	env["NOTMUCH_CONFIG"] = write(t, "notmuch-config", "")
 	if _, err := load(env); err == nil || !strings.Contains(err.Error(), "needs the notmuch program") {
 		t.Errorf("no notmuch: %v", err)
+	}
+}
+
+// trashEnv has everything that moving email to the trash needs. The change
+// function edits the second of its two accounts.
+func trashEnv(t *testing.T, change func(account map[string]any)) map[string]string {
+	t.Helper()
+	fakeNotmuch(t)
+	mail := t.TempDir()
+	var accounts []any
+	for i, name := range []string{"one", "two"} {
+		dir := filepath.Join(mail, name)
+		if err := os.Mkdir(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		a := map[string]any{"name": name, "maildir": dir, "host": "imap.example.com", "port": 993, "tls": "tls",
+			"username_file": write(t, "username", name+"@example.com\n"), "password_file": write(t, "password", "hunter2\n")}
+		if i == 1 {
+			a["trash"] = "Bin"
+			if change != nil {
+				change(a)
+			}
+		}
+		accounts = append(accounts, a)
+	}
+	data, err := json.Marshal(map[string]any{"accounts": accounts})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return map[string]string{"AUTH_TOKEN_FILE": write(t, "token", goodToken), "NOTMUCH_CONFIG": write(t, "notmuch-config", ""),
+		"IMAP_ACCOUNTS_FILE": write(t, "accounts.json", string(data))}
+}
+
+func TestTrashConfiguration(t *testing.T) {
+	c, err := load(trashEnv(t, nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !c.Trash || !c.Read || c.Send || len(c.Accounts) != 2 || c.IMAPTimeout != time.Minute || c.MaxTrashPerRequest != 50 || c.MaxTrashPerHour != 200 {
+		t.Errorf("%+v", c)
+	}
+	if a := c.Accounts[1]; a.Name != "two" || a.Host != "imap.example.com" || a.Port != 993 || !a.ImplicitTLS || a.RootCAs != nil ||
+		a.Username != "two@example.com" || a.Password != "hunter2" || a.Trash != "Bin" || filepath.Base(a.Dir) != "two" {
+		t.Error("wrong account")
+	}
+
+	// Any variable of the group asks for the whole group, and for reading.
+	for _, name := range trashVariables[1:] {
+		env := trashEnv(t, nil)
+		delete(env, "IMAP_ACCOUNTS_FILE")
+		env[name] = "20"
+		if _, err := load(env); err == nil || !strings.Contains(err.Error(), "IMAP_ACCOUNTS_FILE is required, because "+name) {
+			t.Errorf("only %s: %v", name, err)
+		}
+	}
+	env := trashEnv(t, nil)
+	delete(env, "NOTMUCH_CONFIG")
+	if _, err := load(env); err == nil || !strings.Contains(err.Error(), "NOTMUCH_CONFIG is required, because IMAP_ACCOUNTS_FILE") {
+		t.Errorf("without reading: %v", err)
+	}
+	env = trashEnv(t, nil)
+	env["MAX_TRASH_PER_HOUR"] = "10"
+	if _, err := load(env); err == nil || !strings.Contains(err.Error(), "MAX_TRASH_PER_REQUEST must not be larger") {
+		t.Errorf("limits: %v", err)
+	}
+	for _, content := range []string{"", "{}", `{"accounts":[]}`, "[]", `{"accounts":[]} x`} {
+		env["IMAP_ACCOUNTS_FILE"] = write(t, "accounts.json", content)
+		if _, err := load(env); err == nil || !strings.Contains(err.Error(), "IMAP_ACCOUNTS_FILE") {
+			t.Errorf("file %q: %v", content, err)
+		}
+	}
+}
+
+func TestRejectsBadAccount(t *testing.T) {
+	for name, tc := range map[string]struct {
+		change func(a map[string]any)
+		want   string
+	}{
+		"misspelled setting":   {func(a map[string]any) { a["tls_skip_hostname"] = true }, "tls_skip_hostname"},
+		"no name":              {func(a map[string]any) { a["name"] = "" }, "name"},
+		"name with a line":     {func(a map[string]any) { a["name"] = "a\nb" }, "name"},
+		"same name":            {func(a map[string]any) { a["name"] = "one" }, "another account"},
+		"relative folder":      {func(a map[string]any) { a["maildir"] = "two" }, "absolute"},
+		"missing folder":       {func(a map[string]any) { a["maildir"] = a["maildir"].(string) + "x" }, "maildir"},
+		"folder is a file":     {func(a map[string]any) { a["maildir"] = a["password_file"] }, "must be a folder"},
+		"folder has the other": {func(a map[string]any) { a["maildir"] = filepath.Dir(a["maildir"].(string)) }, "overlaps"},
+		"folder in the other": {func(a map[string]any) {
+			a["maildir"] = filepath.Join(filepath.Dir(a["maildir"].(string)), "one", "INBOX")
+			os.Mkdir(a["maildir"].(string), 0o755)
+		}, "overlaps"},
+		"no host":              {func(a map[string]any) { delete(a, "host") }, "host"},
+		"no port":              {func(a map[string]any) { delete(a, "port") }, "port"},
+		"plaintext":            {func(a map[string]any) { a["tls"] = "none" }, "unencrypted"},
+		"skip name without CA": {func(a map[string]any) { a["tls_skip_hostname_check"] = true }, "requires ca_file"},
+		"CA is not PEM":        {func(a map[string]any) { a["ca_file"] = a["password_file"] }, "PEM"},
+		"no password":          {func(a map[string]any) { delete(a, "password_file") }, "password_file"},
+		"no user name":         {func(a map[string]any) { delete(a, "username_file") }, "username_file"},
+		"missing password":     {func(a map[string]any) { a["password_file"] = "/nope" }, "password_file"},
+	} {
+		_, err := load(trashEnv(t, tc.change))
+		if err == nil || !strings.Contains(err.Error(), tc.want) || !strings.Contains(err.Error(), "accounts[1]") && name != "misspelled setting" {
+			t.Errorf("%s: %v", name, err)
+		}
+		if err != nil && strings.Contains(err.Error(), "hunter2") {
+			t.Errorf("%s: the error has the password", name)
+		}
 	}
 }

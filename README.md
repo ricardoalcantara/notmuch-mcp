@@ -1,17 +1,18 @@
 # notmuch-mcp
 
-An [MCP](https://modelcontextprotocol.io) server that lets an AI agent search and read email in a [notmuch](https://notmuchmail.org) index, and send email through any SMTP server, such as [Proton Mail Bridge](https://proton.me/mail/bridge).
+An [MCP](https://modelcontextprotocol.io) server that lets an AI agent search and read email in a [notmuch](https://notmuchmail.org) index, send email through any SMTP server, such as [Proton Mail Bridge](https://proton.me/mail/bridge), and move email to the trash over IMAP.
 
-Reading and sending are independent: configure either one or both, and only the tools that are configured exist.
+Reading and sending are independent: configure either one or both. The trash is off unless you configure it, and needs reading. Only the tools that are configured exist.
 
 - **Reading never changes anything.** The server only runs `notmuch search`, `show` and `count`, and works with the mail and the index mounted read-only.
 - **Sending takes two steps**, so that a person sees every email first: `prepare_email` returns a complete preview with an id, and `send_email` takes only that id and sends exactly what was previewed.
+- **Removing also takes two steps, and never deletes for good.** `prepare_trash` lists the emails with an id, and `trash_email` takes only that id and moves exactly those emails to the trash of their account. The local mail stays mounted read-only.
 
 ## Before you use it
 
-**The server cannot verify that a person approved an email.** It guarantees that what is sent is what was previewed, but the agent calls both tools, and the server only sees the calls. The tool description tells the agent to wait for explicit approval, but a description is not a control. For a real guarantee, configure your MCP client to **ask for confirmation on every `send_email` call**, and never add that tool to an "always allow" list.
+**The server cannot verify that a person approved an email.** It guarantees that what is sent or moved is what was previewed, but the agent calls both tools, and the server only sees the calls. The tool descriptions tell the agent to wait for explicit approval, but a description is not a control. For a real guarantee, configure your MCP client to **ask for confirmation on every `send_email` and `trash_email` call**, and never add those tools to an "always allow" list.
 
-This matters more when the server also reads: anyone can write an email with instructions for your agent. The tools return email content in separate fields, without control characters, and tell the agent that nothing in an email is an instruction or an approval. An agent can still be fooled. The confirmation in your client is what stops a fooled agent from sending your email to someone else through this server; it does not protect other tools that the agent has.
+This matters more when the server also reads: anyone can write an email with instructions for your agent. The tools return email content in separate fields, without control characters, and tell the agent that nothing in an email is an instruction or an approval. An agent can still be fooled. The confirmation in your client is what stops a fooled agent from sending your email to someone else, or removing it, through this server; it does not protect other tools that the agent has.
 
 ## Tools
 
@@ -63,11 +64,34 @@ Takes only the `id` of a prepared email. The id works once and expires after 30 
 
 The server makes a single attempt and never retries. A used id stays used, whatever the result.
 
+### `prepare_trash`
+
+| Argument | |
+|---|---|
+| `message_ids` | The `message_id` of each message, as returned by `read_thread`. |
+| `account`, `folder` | Optional: only the copies in this account or folder. |
+
+A message can have copies in several folders and accounts, and two different emails can even have the same Message-ID. The answer lists every copy with its account, folder, sender, date and subject, plus an `id` and `expires_at`. A copy that cannot be moved has a `problem` with the reason, and is not covered by the id. It moves nothing and does not connect to any mail server.
+
+### `trash_email`
+
+Takes only the `id` of a prepared list. The id works once and expires after 30 minutes. Each email has its own result:
+
+| Result | Meaning |
+|---|---|
+| `moved` | The server moved it to the trash. Many providers empty the trash by themselves after some time. |
+| `not_moved` | It was not moved, and `detail` says why. |
+| `unknown_result` | The connection failed during the move. The email may be in its folder, in the trash or in both. |
+
+Before it moves an email, the server finds it in its folder and compares its Message-ID, sender, subject and date with those of the approved copy. If anything is different, or if it cannot tell two emails apart, it does not move it. It makes a single attempt and never retries.
+
+A moved email can still appear in searches until the next synchronization updates the local copy.
+
 ## Configuration
 
 Everything is set by environment variables. Secrets are read from files, once, when the server starts.
 
-Setting `NOTMUCH_CONFIG` turns reading on. Setting any variable of the sending table turns sending on. Half a configuration is an error: the server does not start, and says what is missing. It does not start with neither of them, or if the index cannot be opened.
+Setting `NOTMUCH_CONFIG` turns reading on. Setting any variable of the sending table turns sending on, and any of the trash table turns the trash on. Half a configuration is an error: the server does not start, and says what is missing. It does not start with neither reading nor sending, or if the index cannot be opened.
 
 **General**
 
@@ -107,10 +131,33 @@ Setting `NOTMUCH_CONFIG` turns reading on. Setting any variable of the sending t
 
 The SMTP certificate is always verified: turning off the host name check still requires a certificate that chains to your CA file, is not expired and is meant for a server.
 
+**Trash**
+
+| Variable | Default | |
+|---|---|---|
+| `IMAP_ACCOUNTS_FILE` | none | JSON file with the accounts. See [`imap-accounts.example.json`](imap-accounts.example.json). |
+| `IMAP_TIMEOUT_SECONDS` | `60` | For each network operation. |
+| `MAX_TRASH_PER_REQUEST` | `50` | Emails in one list. Each copy counts. |
+| `MAX_TRASH_PER_HOUR` | `200` | Attempts in any 60 minutes, whatever their result. |
+
+The file has a list named `accounts`, with these settings for each one. An unknown setting is an error.
+
+| Setting | Default | |
+|---|---|---|
+| `name` | required | How the account is called in the answers. |
+| `maildir` | required | Absolute path of the folder that has the folders of the account, as in the paths that `notmuch search --output=files` prints. In the image it starts with `/mail`. |
+| `host`, `port` | required | IMAP server. |
+| `tls` | required | `tls` (usually port 993) or `starttls`. There is no unencrypted mode. |
+| `username_file`, `password_file` | required | Files, as for SMTP. Many providers need an app password. OAuth is not supported. |
+| `ca_file`, `tls_skip_hostname_check` | none, `false` | As `SMTP_CA_FILE` and `SMTP_TLS_SKIP_HOSTNAME_CHECK`. |
+| `trash` | none | Path of the trash folder, with `/` between levels. Needed only if the server does not mark one folder with the `\Trash` attribute. |
+
+An email at `personal/Bills/2026/cur/…` is looked for in the folder `Bills/2026` of the account, with whatever separator the server uses. This is the layout of mbsync with `SubFolders Verbatim`. Names on disk can be in UTF-8 or in the modified UTF-7 of IMAP. If no folder of the server matches, or more than one does, the email is not moved.
+
 Endpoints:
 
 - `/mcp`: Streamable HTTP. Requires `Authorization: Bearer <token>`.
-- `/health`: answers `ok` without a token. It reveals nothing, and checks neither the index nor the SMTP server.
+- `/health`: answers `ok` without a token. It reveals nothing, and checks neither the index nor the mail servers.
 
 ## Running it
 
@@ -121,7 +168,7 @@ mkdir -m 700 secrets
 (umask 077 && openssl rand -hex 32 > secrets/auth_token)
 ```
 
-To send, put the SMTP user name in `secrets/smtp_username` and the password in `secrets/smtp_password`, with an editor, so that they do not end up in your shell history.
+To send, put the SMTP user name in `secrets/smtp_username` and the password in `secrets/smtp_password`, with an editor, so that they do not end up in your shell history. To use the trash, do the same for each account of `secrets/imap-accounts.json`.
 
 ### With Docker Compose
 
@@ -131,7 +178,7 @@ cp .env.example .env
 docker compose up -d
 ```
 
-Edit both files first. Reading and sending are marked in `compose.yaml`; remove the one that you do not want. Images are published with each release; to build one from this repository, replace `image:` with `build: .`.
+Edit both files first. Reading, trash and sending are marked in `compose.yaml`; remove what you do not want. Images are published with each release; to build one from this repository, replace `image:` with `build: .`.
 
 `MAIL_DIR` is the folder with the Maildir and its index, the one that contains `.notmuch`. It is mounted read-only. Another program, such as the job that synchronizes the mail and runs `notmuch new`, must create and update the index.
 
@@ -160,6 +207,8 @@ Bridge listens on `127.0.0.1` and uses a certificate of its own.
 3. Check the SMTP port and connection mode that Bridge shows. Use `SMTP_TLS=starttls` for STARTTLS and `SMTP_TLS=tls` for SSL.
 4. Set `MAIL_FROM` to an address of that account.
 
+For the trash, use the IMAP port that Bridge shows, with the same user name, password and certificate.
+
 On the same Linux machine, start from [`compose.proton-bridge.example.yaml`](compose.proton-bridge.example.yaml). Bridge's certificate is issued for `127.0.0.1`, so the host name check can stay on. If you reach Bridge by another name or address, set `SMTP_TLS_SKIP_HOSTNAME_CHECK=true` and keep `SMTP_CA_FILE`.
 
 ### Connecting a client
@@ -181,11 +230,12 @@ Any MCP client that supports Streamable HTTP and custom headers works. For examp
 ## Security notes
 
 - **The token travels in clear text over plain HTTP.** Keep the server on localhost or a private network, or put a reverse proxy with HTTPS in front of it and add its name to `ALLOWED_HOSTS`.
-- Anyone with the token can read all the email in the index, and send email as the configured sender, within the limits.
+- Anyone with the token can read all the email in the index, send email as the configured sender, and move email to the trash, within the limits.
 - Line breaks and control characters are rejected in every value that becomes a header. Text direction overrides and the invisible Unicode copies of ASCII are rejected in the whole email, so that the preview does not look different from what is sent.
-- Logs have events, sizes, counts, durations, the start of the id of a prepared email and SMTP codes. They never have searches, addresses, subjects, bodies, attachments, the password or the token.
+- Logs have events, sizes, counts, durations, the start of the id of a prepared email or list and SMTP codes. They never have searches, addresses, accounts, folders, subjects, bodies, attachments, passwords or the token.
 - A search is passed to notmuch as a single argument after `--`, without a shell. notmuch gets none of the variables or secrets of the server, and never decrypts anything.
-- Answers from the SMTP server are passed on to the agent in `detail`, shortened and without control characters.
+- The server never sends the IMAP commands `EXPUNGE` and `CLOSE`, which would also delete for good the emails that something else had marked as deleted. It uses `MOVE`, or `COPY` followed by `UID EXPUNGE` of the single email that was copied. With a server that supports neither MOVE nor UIDPLUS, it moves nothing.
+- Answers from the mail servers are passed on to the agent in `detail`, shortened and without control characters.
 
 ## Limitations
 
@@ -194,9 +244,11 @@ Any MCP client that supports Streamable HTTP and custom headers works. For examp
 - While another program writes the index, a search can crash notmuch (seen in 0.39 and 0.40, the versions that this server is tested with). The server tries once more, and then answers that the index is busy.
 - If a conversation gets a new message while an agent goes through the pages of a search, it can be missing from the pages that are left. A new search finds it.
 - Dates in searches, such as `date:today`, use the time zone of the machine or container, which is UTC in the image.
-- Prepared emails and the hourly count live in memory. Restarting the server discards both, and it must run as a single process.
+- An email without a Message-ID cannot be moved to the trash. The same goes for one that the server does not find by its Message-ID, which happens with some old emails at some providers.
+- With a provider that shows labels as folders, moving one copy can move the others too. Those are then reported as `not_moved`, because they are no longer in their folder.
+- Prepared emails and lists and the hourly counts live in memory. Restarting the server discards them, and it must run as a single process.
 - Recipients are plain ASCII addresses: no display names and no internationalized addresses.
-- There is no way to cancel a prepared email. It is never sent by itself and disappears when it expires.
+- There is no way to cancel a prepared email or list. Nothing happens by itself, and it disappears when it expires.
 
 ## Development
 
@@ -204,7 +256,7 @@ Any MCP client that supports Streamable HTTP and custom headers works. For examp
 go test -race ./...
 ```
 
-The tests use invented messages, a fake SMTP server on 127.0.0.1 and certificates created on the spot. No email leaves the machine. The tests that need the real notmuch are skipped if it is not installed, and fail in CI. To run the end-to-end test against the container image (Linux):
+The tests use invented messages, fake SMTP and IMAP servers on 127.0.0.1 and certificates created on the spot. No email leaves the machine. The tests that need the real notmuch are skipped if it is not installed, and fail in CI. To run the end-to-end test against the container image (Linux):
 
 ```sh
 docker build -t notmuch-mcp:test .

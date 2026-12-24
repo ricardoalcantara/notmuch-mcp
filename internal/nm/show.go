@@ -1,10 +1,12 @@
 package nm
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 )
 
@@ -105,6 +107,64 @@ func (c *Client) ShowMessage(ctx context.Context, msgID string) (*Message, error
 		}
 	}
 	return nil, ErrNotFound
+}
+
+// Files lists the files of a message: one for each copy of it, and also one for
+// each different message that has the same id.
+func (c *Client) Files(ctx context.Context, msgID string) ([]string, error) {
+	if !ValidMsgID(msgID) {
+		return nil, ErrNotFound
+	}
+	out, err := c.R.Run(ctx, Args("search", []string{"--format=json", "--output=files", "--exclude=false"}, QuoteTerm("id", msgID)))
+	if err != nil {
+		return nil, err
+	}
+	var files []string
+	if err := json.Unmarshal(out, &files); err != nil {
+		return nil, fmt.Errorf("notmuch search: bad JSON: %w", err)
+	}
+	if len(files) == 0 {
+		return nil, ErrNotFound
+	}
+	return files, nil
+}
+
+// copyArgs selects one of the Files of a message, counting from 1.
+func copyArgs(msgID, format string, number int) []string {
+	return Args("show", []string{"--format=" + format, "--entire-thread=false", "--exclude=false", "--decrypt=false",
+		fmt.Sprintf("--duplicate=%d", number)}, QuoteTerm("id", msgID))
+}
+
+// CopyHeaders returns the decoded headers of one of the Files of a message.
+func (c *Client) CopyHeaders(ctx context.Context, msgID string, number int) (map[string]string, error) {
+	out, err := c.R.Run(ctx, slices.Insert(copyArgs(msgID, "json", number), 1, "--body=false"))
+	if err != nil {
+		return nil, err
+	}
+	// With --duplicate, notmuch prints the message alone, without its thread.
+	var m Message
+	if err := json.Unmarshal(out, &m); err != nil {
+		return nil, fmt.Errorf("notmuch show: bad JSON: %w", err)
+	}
+	if m.ID != msgID {
+		return nil, ErrNotFound
+	}
+	return m.Headers, nil
+}
+
+// RawHeader returns the header of one of the Files of a message, as written.
+func (c *Client) RawHeader(ctx context.Context, msgID string, number int) ([]byte, error) {
+	out, err := c.R.Run(ctx, copyArgs(msgID, "raw", number))
+	if err != nil {
+		return nil, err
+	}
+	end := len(out)
+	for _, blank := range []string{"\n\n", "\n\r\n"} {
+		if i := bytes.Index(out[:end], []byte(blank)); i >= 0 {
+			end = i + 1
+		}
+	}
+	return bytes.Clone(out[:end]), nil
 }
 
 // flatten walks a notmuch thread tree: a list of [message, [replies...]] pairs.
