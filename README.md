@@ -137,7 +137,7 @@ The SMTP certificate is always verified: turning off the host name check still r
 |---|---|---|
 | `IMAP_ACCOUNTS_FILE` | none | JSON file with the accounts. See [`imap-accounts.example.json`](imap-accounts.example.json). |
 | `IMAP_TIMEOUT_SECONDS` | `60` | For each network operation. |
-| `MAX_TRASH_PER_REQUEST` | `50` | Emails in one list. Each copy counts. |
+| `MAX_TRASH_PER_REQUEST` | `50` | Emails in one list. Each copy counts. A much larger list may also need a larger `NOTMUCH_TIMEOUT_SECONDS`. |
 | `MAX_TRASH_PER_HOUR` | `200` | Attempts in any 60 minutes, whatever their result. |
 
 The file has a list named `accounts`, with these settings for each one. An unknown setting is an error.
@@ -194,7 +194,7 @@ Each release has archives for Linux and Windows (amd64) and a `checksums.txt`. W
 go build ./cmd/notmuch-mcp
 ```
 
-Reading needs the `notmuch` program in the `PATH` of the server, for example from `apt install notmuch`, and `NOTMUCH_CONFIG` must be set even if your file is in the default place, `~/.notmuch-config`. notmuch does not run natively on Windows, so there the server is expected only to send.
+Reading needs the `notmuch` program in the `PATH` of the server, for example from `apt install notmuch`. The trash also needs a version with `notmuch show --duplicate`; 0.39 and 0.40 are tested. Besides, `NOTMUCH_CONFIG` must be set even if your file is in the default place, `~/.notmuch-config`. notmuch does not run natively on Windows, so there the server is expected only to send.
 
 If notmuch crashes, the system may store a core dump with parts of your email. Prevent it with `ulimit -c 0`, or with `LimitCORE=0` in a systemd unit. The compose examples already do.
 
