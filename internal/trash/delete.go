@@ -71,13 +71,16 @@ func (s *session) erase(e Email, at place) Result {
 	} else if _, ok := headers[at.uid]; ok {
 		return stays("The server accepted the deletion, but the email is still there.")
 	}
-	return Result{Deleted, "Deleted for good. The server confirmed that it is no longer in the trash."}
+	return Result{Deleted, "Deleted from the trash."} // confirm says how much was checked
 }
 
 // confirm looks for the deleted emails in the folder that has everything, if
 // the server marks one. A provider with labels can take an email out of the
 // trash, answer that all went well, and still keep it there. Such a folder can
 // also take a while to be updated, so it is looked at until it settles.
+//
+// Without such a folder nothing more can be known, and the answer says so. It
+// may not exist, or be hidden, which is a setting of Proton Mail Bridge.
 func (s *session) confirm(ctx context.Context, emails []Email, results []Result, settle, every time.Duration) {
 	var pending []int
 	for i, r := range results {
@@ -85,10 +88,19 @@ func (s *session) confirm(ctx context.Context, emails []Email, results []Result,
 			pending = append(pending, i)
 		}
 	}
-	if s.all == "" || len(pending) == 0 {
+	if len(pending) == 0 {
+		return
+	}
+	if s.all == "" {
+		for _, i := range pending {
+			results[i].Detail = "Deleted: the server confirmed that it is no longer in the trash. Only the trash was checked, because the server does not show a folder marked as having all the email. A provider with labels may still keep it there."
+		}
 		return
 	}
 	where := "the folder " + describe(errors.New(s.all))
+	for _, i := range pending {
+		results[i].Detail = "Deleted for good: it is no longer in the trash, nor in " + where + "."
+	}
 	give := func(why string) {
 		for _, i := range pending {
 			results[i] = Result{Unknown, "Unknown result: it is no longer in the trash, but " + why}

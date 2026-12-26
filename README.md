@@ -100,7 +100,7 @@ Takes only the `id` of a list made by `prepare_delete`. **It cannot be undone.**
 
 | Result | Meaning |
 |---|---|
-| `deleted` | The server confirmed that it is no longer in the trash, nor in the folder that has all the email, if the account has one. |
+| `deleted` | The server confirmed that it is no longer in the trash, nor in the folder that has all the email. If the account shows no such folder, `detail` says that only the trash was checked. |
 | `left_in_trash` | It was moved to the trash, but could not be deleted from there safely. `detail` says why. |
 | `not_deleted` | It was not deleted, and `detail` says why. With labels, it can also mean that deleting another copy already removed this one. |
 | `unknown_result` | The connection failed midway, or the provider still shows the email in the folder that has all the email. `detail` says where to look. |
@@ -240,6 +240,8 @@ Bridge listens on `127.0.0.1` and uses a certificate of its own.
 4. Set `MAIL_FROM` to an address of that account.
 
 For the trash, use the IMAP port that Bridge shows, with the same user name, password and certificate.
+
+For permanent deletion, also keep "All Mail" visible in the settings of Bridge. Proton keeps an email that has a label even when it is deleted from the trash, and the server can only notice that by looking in "All Mail".
 
 On the same Linux machine, start from [`compose.proton-bridge.example.yaml`](compose.proton-bridge.example.yaml). Bridge's certificate is issued for `127.0.0.1`, so the host name check can stay on. If you reach Bridge by another name or address, set `SMTP_TLS_SKIP_HOSTNAME_CHECK=true` and keep `SMTP_CA_FILE`.
 

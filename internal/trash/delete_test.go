@@ -73,7 +73,8 @@ func TestDeletesOnlyWhatWasAsked(t *testing.T) {
 			}
 			s.Add("Folder/Sub", raw("x@example.com", "other"))
 			for _, r := range erase(t, a, email("INBOX", "1@example.com", "mail 1"), email("Folder/Sub", "x@example.com", "other"), email("INBOX", "3@example.com", "mail 3")) {
-				expect(t, r, Deleted, "for good")
+				// Nothing marks a folder with all the email, and the answer says so.
+				expect(t, r, Deleted, "Only the trash was checked")
 			}
 			contents(t, s, "INBOX", "mail 0 (deleted), mail 2")
 			contents(t, s, "Folder/Sub", "")
@@ -251,12 +252,12 @@ func TestDeleteLooksInAllMail(t *testing.T) {
 		detail  string
 		subject string
 	}{
-		"gone at once": {1, "", Deleted, "for good", "one"},
-		"gone late":    {4, "", Deleted, "for good", "one"},
+		"gone at once": {1, "", Deleted, "nor in the folder All Mail", "one"},
+		"gone late":    {4, "", Deleted, "nor in the folder All Mail", "one"},
 		"never gone":   {0, "", Unknown, "All Mail", "one"},
 		"cannot look":  {0, "EXAMINE", Unknown, "All Mail", "one"},
 		// Someone else's email with the same Message-ID is not the deleted one.
-		"another email there": {0, "", Deleted, "for good", "other"},
+		"another email there": {0, "", Deleted, "nor in the folder All Mail", "other"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
