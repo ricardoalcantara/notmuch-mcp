@@ -34,6 +34,9 @@ services:
       # ALLOW_PERMANENT_DELETE: "true"
 
       # Sending
+      # To send from several accounts, remove these variables and use this one
+      # instead. See smtp-accounts.example.json.
+      # SMTP_ACCOUNTS_FILE: /secrets/smtp-accounts.json
       SMTP_HOST: ${SMTP_HOST:?}
       SMTP_PORT: ${SMTP_PORT:?}
       SMTP_TLS: ${SMTP_TLS:?}

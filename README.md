@@ -5,13 +5,15 @@ An [MCP](https://modelcontextprotocol.io) server that lets an AI agent search an
 Reading and sending are independent: configure either one or both. The trash is off unless you configure it, and needs reading. Permanent deletion is off even then, until you allow it. Only the tools that are configured exist.
 
 - **Reading never changes anything.** The server only runs `notmuch search`, `show` and `count`, and works with the mail and the index mounted read-only.
-- **Sending takes two steps**, so that a person sees every email first: `prepare_email` returns a complete preview with an id, and `send_email` takes only that id and sends exactly what was previewed.
+- **Sending takes two steps**, so that a person sees every email first: `prepare_email` returns a complete preview with an id, and `send_email` takes that id and the sender, and sends exactly what was previewed.
 - **Removing also takes two steps.** `prepare_trash` lists the emails with an id, and `trash_email` takes only that id and moves exactly those emails to the trash of their account. The local mail stays mounted read-only.
 - **Permanent deletion is separate, and off by default.** It has its own tools, `prepare_delete` and `delete_email`, its own ids and its own limits. An id that was approved for the trash cannot delete anything for good.
 
 ## Before you use it
 
 **The server cannot verify that a person approved an email.** It guarantees that what is sent, moved or deleted is what was previewed, but the agent calls both tools, and the server only sees the calls. The tool descriptions tell the agent to wait for explicit approval, but a description is not a control. For a real guarantee, configure your MCP client to **ask for confirmation on every `send_email`, `trash_email` and `delete_email` call**, and never add those tools to an "always allow" list.
+
+**That confirmation must show the arguments of the call.** `send_email` takes the sender address for this reason: it lets the person who confirms see which account the email leaves from, even if the agent chose the wrong one or did not show the preview. If the client hides the arguments, only the preview shows it.
 
 This matters more when the server also reads: anyone can write an email with instructions for your agent. The tools return email content in separate fields, without control characters, and tell the agent that nothing in an email is an instruction or an approval. An agent can still be fooled. The confirmation in your client is what stops a fooled agent from sending your email to someone else, or removing it, through this server; it does not protect other tools that the agent has.
 
@@ -48,14 +50,24 @@ An email that only has HTML is converted to plain text, with the address of each
 | `text` | Required plain text body. |
 | `html` | Optional HTML version. Most mail clients show it instead of the text. |
 | `attachments` | Optional list of `filename`, `content_type` and `content_base64`. |
+| `account` | Name of the account that the user chose to send from. Required if there is more than one, and optional otherwise. |
 
-It returns `id`, `expires_at` and `preview`: sender, every recipient, subject, text, HTML source, and the name, type, size and SHA-256 of each attachment. Bcc recipients are in the preview, but never in the message.
+The person chooses the account, for example with "send it from my personal account", and the agent only passes the choice on. The description of the tool lists the configured accounts with their addresses, and tells the agent to ask when the person did not say, instead of guessing from the subject, the recipients or an earlier email. Without a valid name the answer is an error with the names that exist, which also tells the agent to ask. The server never picks an account, and the agent can never give a sender address.
 
-It sends nothing. The sender is fixed by the configuration. Attachments travel inside the call; the server never reads files that the agent names.
+**The server cannot verify who chose the account.** What protects you is that the preview shows the account and the sender before you approve the email, and that the confirmation of `send_email` shows the sender again, so check them there.
+
+It returns `id`, `expires_at` and `preview`: account, sender, every recipient, subject, text, HTML source, and the name, type, size and SHA-256 of each attachment. Bcc recipients are in the preview, but never in the message.
+
+It sends nothing. Attachments travel inside the call; the server never reads files that the agent names.
 
 ### `send_email`
 
-Takes only the `id` of a prepared email. The id works once and expires after 30 minutes.
+| Argument | |
+|---|---|
+| `id` | The id of a prepared email. It works once and expires after 30 minutes. |
+| `from` | The sender in the preview: its address, or the whole `from` of the preview. Always required, even with a single account. |
+
+The id belongs to the account in the preview: the email goes out through the server of that account or not at all. `from` never changes that. It is there to be seen in the confirmation of your client, and the server compares it with the prepared email. If it is different, the answer is `not_sent`, without any connection to a mail server. The id is then spent and the attempt counts towards the hourly limit, because what was confirmed is not what was prepared: the email has to be prepared and approved again.
 
 | Result | Meaning |
 |---|---|
@@ -115,7 +127,7 @@ Whether a provider keeps backups of what was deleted is beyond this server.
 
 Everything is set by environment variables. Secrets are read from files, once, when the server starts.
 
-Setting `NOTMUCH_CONFIG` turns reading on. Setting any variable of the sending table turns sending on, and any of the trash table turns the trash on. Half a configuration is an error: the server does not start, and says what is missing. It does not start with neither reading nor sending, or if the index cannot be opened.
+Setting `NOTMUCH_CONFIG` turns reading on. Setting any variable of the sending tables turns sending on, and any of the trash table turns the trash on. Half a configuration is an error: the server does not start, and says what is missing. It does not start with neither reading nor sending, or if the index cannot be opened.
 
 **General**
 
@@ -137,6 +149,8 @@ Setting `NOTMUCH_CONFIG` turns reading on. Setting any variable of the sending t
 
 **Sending**
 
+To send from one account, describe it with these variables:
+
 | Variable | Default | |
 |---|---|---|
 | `SMTP_HOST` | required | |
@@ -145,12 +159,31 @@ Setting `NOTMUCH_CONFIG` turns reading on. Setting any variable of the sending t
 | `SMTP_CA_FILE` | system CAs | PEM file. When set, **only** its certificates are trusted. |
 | `SMTP_TLS_SKIP_HOSTNAME_CHECK` | `false` | Accept a certificate issued for another name. Requires `SMTP_CA_FILE`. |
 | `SMTP_USERNAME_FILE`, `SMTP_PASSWORD_FILE` | none | Set both, or neither for a server without authentication. PLAIN and LOGIN are supported. |
-| `SMTP_TIMEOUT_SECONDS` | `60` | For each network operation. The answer to the message content may take up to 10 minutes. |
-| `MAIL_FROM` | required | Sender address. |
+| `MAIL_FROM` | required | Sender address. It is also the name of the account in the tools. |
 | `MAIL_FROM_NAME` | none | Sender display name. |
+
+To send from several accounts, set `SMTP_ACCOUNTS_FILE` instead, to a JSON file such as [`smtp-accounts.example.json`](smtp-accounts.example.json). Setting it together with any variable of the table above is an error. The file has a list named `accounts`, with these settings for each one. An unknown setting is an error.
+
+| Setting | Default | |
+|---|---|---|
+| `name` | required | What you call the account when you ask for an email. The agent sees all the names and addresses. |
+| `host`, `port` | required | SMTP server. |
+| `tls` | required | As `SMTP_TLS`. |
+| `ca_file`, `tls_skip_hostname_check` | system CAs, `false` | As `SMTP_CA_FILE` and `SMTP_TLS_SKIP_HOSTNAME_CHECK`. They apply only to this account. |
+| `username_file`, `password_file` | none | As `SMTP_USERNAME_FILE` and `SMTP_PASSWORD_FILE`. Many providers need an app password. OAuth is not supported. |
+| `from` | required | Sender address. |
+| `from_name` | none | Sender display name. |
+
+An account never uses the server, the credentials or the CA file of another one, and a failure in one account never makes the email go out through another.
+
+These variables are optional and apply to all the accounts, in both cases:
+
+| Variable | Default | |
+|---|---|---|
+| `SMTP_TIMEOUT_SECONDS` | `60` | For each network operation. The answer to the message content may take up to 10 minutes. |
 | `MAX_MESSAGE_BYTES` | `10485760` | Size of the encoded message. Attachments grow by about 37% when encoded. |
 | `MAX_RECIPIENTS` | `20` | Per email, counting to, cc and bcc. |
-| `MAX_SENDS_PER_HOUR` | `20` | Attempts in any 60 minutes, whatever their result. |
+| `MAX_SENDS_PER_HOUR` | `20` | Attempts in any 60 minutes, whatever their result. It is one count for all the accounts together, so that adding an account does not let a fooled agent send more. |
 | `MAX_PENDING_DRAFTS` | `50` | Prepared emails waiting at the same time. Together they may also hold at most 5 × `MAX_MESSAGE_BYTES`. |
 
 The SMTP certificate is always verified: turning off the host name check still requires a certificate that chains to your CA file, is not expired and is meant for a server.
@@ -200,7 +233,7 @@ mkdir -m 700 secrets
 (umask 077 && openssl rand -hex 32 > secrets/auth_token)
 ```
 
-To send, put the SMTP user name in `secrets/smtp_username` and the password in `secrets/smtp_password`, with an editor, so that they do not end up in your shell history. To use the trash, do the same for each account of `secrets/imap-accounts.json`.
+To send, put the SMTP user name in `secrets/smtp_username` and the password in `secrets/smtp_password`, with an editor, so that they do not end up in your shell history. To send from several accounts, do that for each account of `secrets/smtp-accounts.json`. To use the trash, do the same for each account of `secrets/imap-accounts.json`.
 
 ### With Docker Compose
 
@@ -239,6 +272,8 @@ Bridge listens on `127.0.0.1` and uses a certificate of its own.
 3. Check the SMTP port and connection mode that Bridge shows. Use `SMTP_TLS=starttls` for STARTTLS and `SMTP_TLS=tls` for SSL.
 4. Set `MAIL_FROM` to an address of that account.
 
+To send from Bridge and from another provider, describe both in `SMTP_ACCOUNTS_FILE`, and set `ca_file` only for Bridge.
+
 For the trash, use the IMAP port that Bridge shows, with the same user name, password and certificate.
 
 For permanent deletion, also keep "All Mail" visible in the settings of Bridge. Proton keeps an email that has a label even when it is deleted from the trash, and the server can only notice that by looking in "All Mail".
@@ -264,7 +299,7 @@ Any MCP client that supports Streamable HTTP and custom headers works. For examp
 ## Security notes
 
 - **The token travels in clear text over plain HTTP.** Keep the server on localhost or a private network, or put a reverse proxy with HTTPS in front of it and add its name to `ALLOWED_HOSTS`.
-- Anyone with the token can read all the email in the index, send email as the configured sender, and move email to the trash, within the limits. With `ALLOW_PERMANENT_DELETE`, that includes deleting email for good.
+- Anyone with the token can read all the email in the index, send email from any configured account, and move email to the trash, within the limits. With `ALLOW_PERMANENT_DELETE`, that includes deleting email for good.
 - Line breaks and control characters are rejected in every value that becomes a header. Text direction overrides and the invisible Unicode copies of ASCII are rejected in the whole email, so that the preview does not look different from what is sent.
 - Logs have events, sizes, counts, durations, the start of the id of a prepared email or list and SMTP codes. They never have searches, addresses, accounts, folders, subjects, bodies, attachments, passwords or the token.
 - A search is passed to notmuch as a single argument after `--`, without a shell. notmuch gets none of the variables or secrets of the server, and never decrypts anything.

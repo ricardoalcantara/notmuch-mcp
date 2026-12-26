@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/ricardoalcantara/notmuch-mcp/internal/message"
+	"github.com/ricardoalcantara/notmuch-mcp/internal/smtpclient"
 	"github.com/ricardoalcantara/notmuch-mcp/internal/trash"
 )
 
@@ -29,9 +30,12 @@ const minTokenLength = 32
 // missing. Reading and sending are independent, and the trash needs reading.
 // Deleting for good needs the trash and its own explicit permission.
 var (
-	sendVariables = []string{"SMTP_HOST", "SMTP_PORT", "SMTP_TLS", "SMTP_CA_FILE", "SMTP_TLS_SKIP_HOSTNAME_CHECK",
-		"SMTP_USERNAME_FILE", "SMTP_PASSWORD_FILE", "SMTP_TIMEOUT_SECONDS", "MAIL_FROM", "MAIL_FROM_NAME",
-		"MAX_MESSAGE_BYTES", "MAX_RECIPIENTS", "MAX_SENDS_PER_HOUR", "MAX_PENDING_DRAFTS"}
+	// senderVariables describe a single account, and SMTP_ACCOUNTS_FILE has any
+	// number of them. The rest of sendVariables applies to every account.
+	senderVariables = []string{"SMTP_HOST", "SMTP_PORT", "SMTP_TLS", "SMTP_CA_FILE", "SMTP_TLS_SKIP_HOSTNAME_CHECK",
+		"SMTP_USERNAME_FILE", "SMTP_PASSWORD_FILE", "MAIL_FROM", "MAIL_FROM_NAME"}
+	sendVariables = append([]string{"SMTP_ACCOUNTS_FILE", "SMTP_TIMEOUT_SECONDS",
+		"MAX_MESSAGE_BYTES", "MAX_RECIPIENTS", "MAX_SENDS_PER_HOUR", "MAX_PENDING_DRAFTS"}, senderVariables...)
 	readVariables  = []string{"NOTMUCH_CONFIG", "NOTMUCH_TIMEOUT_SECONDS", "NOTMUCH_MAX_PROCESSES", "MAX_TEXT_CHARS"}
 	trashVariables = []string{"IMAP_ACCOUNTS_FILE", "IMAP_TIMEOUT_SECONDS", "MAX_TRASH_PER_REQUEST", "MAX_TRASH_PER_HOUR"}
 )
@@ -57,16 +61,7 @@ type Config struct {
 	NotmuchMaxProcesses int
 	MaxTextChars        int
 
-	SMTPHost          string
-	SMTPPort          int
-	ImplicitTLS       bool           // TLS from the first byte; STARTTLS otherwise
-	RootCAs           *x509.CertPool // nil means the system's authorities
-	SkipHostnameCheck bool
-	Username          string // empty means no authentication
-	Password          string
-	SMTPTimeout       time.Duration
-
-	From mail.Address
+	Senders []Sender // at least one if Send
 
 	Token        string
 	ListenAddr   string
@@ -77,6 +72,14 @@ type Config struct {
 	MaxRecipients    int
 	MaxSendsPerHour  int
 	MaxPendingDrafts int
+}
+
+// Sender is an account that email can be sent from. Each one has its own server,
+// credentials and certificate authorities.
+type Sender struct {
+	Name string
+	From mail.Address
+	SMTP smtpclient.Client
 }
 
 // ListenAddress is the host:port to listen on.
@@ -222,7 +225,7 @@ func Load(getenv func(string) string) (*Config, error) {
 		l.trash(c, name)
 	}
 	if !c.Read && !c.Send {
-		l.fail("there is nothing to do: set NOTMUCH_CONFIG to read email, SMTP_HOST and the other SMTP variables to send it, or both")
+		l.fail("there is nothing to do: set NOTMUCH_CONFIG to read email, SMTP_ACCOUNTS_FILE or SMTP_HOST and the other SMTP variables to send it, or both")
 	}
 	if err := errors.Join(l.errs...); err != nil {
 		return nil, err
@@ -263,18 +266,80 @@ func (l *loader) authorities(name, path string) *x509.CertPool {
 	return pool
 }
 
+// endpoint is what an account of IMAP_ACCOUNTS_FILE and one of SMTP_ACCOUNTS_FILE
+// have in common.
+type endpoint struct {
+	Name         string `json:"name"`
+	Host         string `json:"host"`
+	Port         int    `json:"port"`
+	TLS          string `json:"tls"`
+	CAFile       string `json:"ca_file"`
+	SkipHostname bool   `json:"tls_skip_hostname_check"`
+	UsernameFile string `json:"username_file"`
+	PasswordFile string `json:"password_file"`
+}
+
 // account is an entry of IMAP_ACCOUNTS_FILE.
 type account struct {
-	Name          string `json:"name"`
+	endpoint
 	Maildir       string `json:"maildir"`
-	Host          string `json:"host"`
-	Port          int    `json:"port"`
-	TLS           string `json:"tls"`
-	CAFile        string `json:"ca_file"`
-	SkipHostname  bool   `json:"tls_skip_hostname_check"`
-	UsernameFile  string `json:"username_file"`
-	PasswordFile  string `json:"password_file"`
 	TrashOverride string `json:"trash"`
+}
+
+// sender is an entry of SMTP_ACCOUNTS_FILE.
+type sender struct {
+	endpoint
+	From     string `json:"from"`
+	FromName string `json:"from_name"`
+}
+
+// accounts reads the JSON file that the variable points to.
+func accounts[T any](l *loader, name string) []T {
+	data, err := os.ReadFile(l.getenv(name))
+	if err != nil {
+		l.fail("%s: %w", name, err)
+		return nil
+	}
+	var file struct {
+		Accounts []T `json:"accounts"`
+	}
+	d := json.NewDecoder(bytes.NewReader(data))
+	d.DisallowUnknownFields() // a misspelled setting must not be ignored
+	if err := d.Decode(&file); err != nil {
+		l.fail("%s is not valid: %w", name, err)
+		return nil
+	}
+	if d.More() {
+		l.fail("%s has something after the accounts", name)
+	}
+	if len(file.Accounts) == 0 {
+		l.fail("%s has no accounts", name)
+	}
+	return file.Accounts
+}
+
+// endpoint validates e. It returns whether TLS starts with the first byte, and
+// the authorities to trust, which are nil for the system's.
+func (l *loader) endpoint(where, protocol string, e endpoint) (implicitTLS bool, roots *x509.CertPool) {
+	if e.Name == "" || len(e.Name) > 100 || message.ValidateHeaderText(e.Name) != nil {
+		l.fail("%s.name must be a short line of text", where)
+	}
+	if e.Host == "" {
+		l.fail("%s.host is required", where)
+	}
+	if e.Port < 1 || e.Port > 65535 {
+		l.fail("%s.port must be a number from 1 to 65535", where)
+	}
+	if e.TLS != "tls" && e.TLS != "starttls" {
+		l.fail("%s.tls must be tls or starttls; unencrypted %s is not supported", where, protocol)
+	}
+	if e.CAFile != "" {
+		roots = l.authorities(where+".ca_file", e.CAFile)
+	} else if e.SkipHostname {
+		// Any certificate issued to anyone by a public authority would pass.
+		l.fail("%s.tls_skip_hostname_check requires ca_file", where)
+	}
+	return e.TLS == "tls", roots
 }
 
 func (l *loader) trash(c *Config, because string) {
@@ -284,32 +349,11 @@ func (l *loader) trash(c *Config, because string) {
 	if c.MaxTrashPerRequest > c.MaxTrashPerHour {
 		l.fail("MAX_TRASH_PER_REQUEST must not be larger than MAX_TRASH_PER_HOUR")
 	}
-	path := l.getenv("IMAP_ACCOUNTS_FILE")
-	if path == "" {
+	if l.getenv("IMAP_ACCOUNTS_FILE") == "" {
 		l.fail("IMAP_ACCOUNTS_FILE is required, because %s is set", because)
 		return
 	}
-	data, err := os.ReadFile(path)
-	if err != nil {
-		l.fail("IMAP_ACCOUNTS_FILE: %w", err)
-		return
-	}
-	var file struct {
-		Accounts []account `json:"accounts"`
-	}
-	d := json.NewDecoder(bytes.NewReader(data))
-	d.DisallowUnknownFields() // a misspelled setting must not be ignored
-	if err := d.Decode(&file); err != nil {
-		l.fail("IMAP_ACCOUNTS_FILE is not valid: %w", err)
-		return
-	}
-	if d.More() {
-		l.fail("IMAP_ACCOUNTS_FILE has something after the accounts")
-	}
-	if len(file.Accounts) == 0 {
-		l.fail("IMAP_ACCOUNTS_FILE has no accounts")
-	}
-	for i, a := range file.Accounts {
+	for i, a := range accounts[account](l, "IMAP_ACCOUNTS_FILE") {
 		c.Accounts = append(c.Accounts, l.account(fmt.Sprintf("IMAP_ACCOUNTS_FILE: accounts[%d]", i), a, c.Accounts))
 	}
 }
@@ -317,9 +361,7 @@ func (l *loader) trash(c *Config, because string) {
 func (l *loader) account(where string, a account, others []trash.Account) trash.Account {
 	out := trash.Account{Name: a.Name, Dir: filepath.Clean(a.Maildir), Host: a.Host, Port: a.Port, SkipHostnameCheck: a.SkipHostname,
 		Username: l.secretFile(where+".username_file", a.UsernameFile), Password: l.secretFile(where+".password_file", a.PasswordFile), Trash: a.TrashOverride}
-	if a.Name == "" || len(a.Name) > 100 || message.ValidateHeaderText(a.Name) != nil {
-		l.fail("%s.name must be a short line of text", where)
-	}
+	out.ImplicitTLS, out.RootCAs = l.endpoint(where, "IMAP", a.endpoint)
 	if !filepath.IsAbs(a.Maildir) {
 		l.fail("%s.maildir must be the absolute path of the account's folder", where)
 	} else if info, err := os.Stat(a.Maildir); err != nil {
@@ -336,24 +378,6 @@ func (l *loader) account(where string, a account, others []trash.Account) trash.
 			l.fail("%s.maildir overlaps the one of another account", where)
 		}
 	}
-	if a.Host == "" {
-		l.fail("%s.host is required", where)
-	}
-	if a.Port < 1 || a.Port > 65535 {
-		l.fail("%s.port must be a number from 1 to 65535", where)
-	}
-	switch a.TLS {
-	case "tls":
-		out.ImplicitTLS = true
-	case "starttls":
-	default:
-		l.fail("%s.tls must be tls or starttls; unencrypted IMAP is not supported", where)
-	}
-	if a.CAFile != "" {
-		out.RootCAs = l.authorities(where+".ca_file", a.CAFile)
-	} else if a.SkipHostname {
-		l.fail("%s.tls_skip_hostname_check requires ca_file", where)
-	}
 	if a.UsernameFile == "" || a.PasswordFile == "" {
 		l.fail("%s needs username_file and password_file", where)
 	}
@@ -361,43 +385,79 @@ func (l *loader) account(where string, a account, others []trash.Account) trash.
 }
 
 func (l *loader) send(c *Config, because string) {
-	c.SMTPHost = l.getenv("SMTP_HOST")
-	c.SMTPPort = l.number("SMTP_PORT", 0, 1, 65535)
-	c.SkipHostnameCheck = l.boolean("SMTP_TLS_SKIP_HOSTNAME_CHECK")
-	c.Username = l.secret("SMTP_USERNAME_FILE")
-	c.Password = l.secret("SMTP_PASSWORD_FILE")
-	c.SMTPTimeout = time.Duration(l.number("SMTP_TIMEOUT_SECONDS", 60, 1, 600)) * time.Second
-	c.From = mail.Address{Name: l.getenv("MAIL_FROM_NAME"), Address: l.getenv("MAIL_FROM")}
 	c.MaxMessageBytes = l.number("MAX_MESSAGE_BYTES", 10<<20, 1024, 100<<20)
 	c.MaxRecipients = l.number("MAX_RECIPIENTS", 20, 1, 1000)
 	c.MaxSendsPerHour = l.number("MAX_SENDS_PER_HOUR", 20, 1, 10000)
 	c.MaxPendingDrafts = l.number("MAX_PENDING_DRAFTS", 50, 1, 10000)
+	timeout := time.Duration(l.number("SMTP_TIMEOUT_SECONDS", 60, 1, 600)) * time.Second
 
-	if c.SMTPHost == "" {
-		l.fail("SMTP_HOST is required, because %s is set", because)
+	if l.getenv("SMTP_ACCOUNTS_FILE") == "" {
+		c.Senders = []Sender{l.onlySender(because)}
+	} else {
+		if name := l.firstSet(senderVariables); name != "" {
+			l.fail("SMTP_ACCOUNTS_FILE cannot be combined with %s: describe every account in the file, or a single one with variables", name)
+		}
+		for i, a := range accounts[sender](l, "SMTP_ACCOUNTS_FILE") {
+			c.Senders = append(c.Senders, l.sender(fmt.Sprintf("SMTP_ACCOUNTS_FILE: accounts[%d]", i), a, c.Senders))
+		}
+	}
+	for i := range c.Senders {
+		c.Senders[i].SMTP.Timeout = timeout
+	}
+}
+
+func (l *loader) sender(where string, a sender, others []Sender) Sender {
+	out := Sender{Name: a.Name, From: l.from(where+".from", a.From, where+".from_name", a.FromName),
+		SMTP: smtpclient.Client{Host: a.Host, Port: a.Port, SkipHostnameCheck: a.SkipHostname,
+			Username: l.secretFile(where+".username_file", a.UsernameFile), Password: l.secretFile(where+".password_file", a.PasswordFile)}}
+	out.SMTP.ImplicitTLS, out.SMTP.RootCAs = l.endpoint(where, "SMTP", a.endpoint)
+	for _, o := range others {
+		if strings.EqualFold(o.Name, a.Name) { // a person has to tell them apart in a preview
+			l.fail("%s.name is already the name of another account", where)
+		}
+	}
+	if (a.UsernameFile == "") != (a.PasswordFile == "") {
+		l.fail("%s: username_file and password_file must be set together", where)
+	}
+	return out
+}
+
+func (l *loader) from(addressName, address, nameName, name string) mail.Address {
+	if err := message.ValidateAddress(address); err != nil {
+		l.fail("%s %w", addressName, err)
+	}
+	if err := message.ValidateHeaderText(name); err != nil {
+		l.fail("%s %w", nameName, err)
+	} else if len(name) > 100 {
+		l.fail("%s is too long", nameName)
+	}
+	return mail.Address{Name: name, Address: address}
+}
+
+// onlySender reads the account that the variables describe. Its name is its
+// address, because there is no variable for it.
+func (l *loader) onlySender(because string) Sender {
+	out := Sender{Name: l.getenv("MAIL_FROM"), From: l.from("MAIL_FROM", l.getenv("MAIL_FROM"), "MAIL_FROM_NAME", l.getenv("MAIL_FROM_NAME")),
+		SMTP: smtpclient.Client{Host: l.getenv("SMTP_HOST"), Port: l.number("SMTP_PORT", 0, 1, 65535),
+			SkipHostnameCheck: l.boolean("SMTP_TLS_SKIP_HOSTNAME_CHECK"),
+			Username:          l.secret("SMTP_USERNAME_FILE"), Password: l.secret("SMTP_PASSWORD_FILE")}}
+	if out.SMTP.Host == "" {
+		l.fail("SMTP_HOST, or SMTP_ACCOUNTS_FILE for several accounts, is required, because %s is set", because)
 	}
 	switch l.getenv("SMTP_TLS") {
 	case "tls":
-		c.ImplicitTLS = true
+		out.SMTP.ImplicitTLS = true
 	case "starttls":
 	default:
 		l.fail("SMTP_TLS must be tls or starttls; unencrypted SMTP is not supported")
 	}
 	if path := l.getenv("SMTP_CA_FILE"); path != "" {
-		c.RootCAs = l.authorities("SMTP_CA_FILE", path)
-	} else if c.SkipHostnameCheck {
-		// Any certificate issued to anyone by a public authority would pass.
+		out.SMTP.RootCAs = l.authorities("SMTP_CA_FILE", path)
+	} else if out.SMTP.SkipHostnameCheck {
 		l.fail("SMTP_TLS_SKIP_HOSTNAME_CHECK requires SMTP_CA_FILE")
 	}
 	if (l.getenv("SMTP_USERNAME_FILE") == "") != (l.getenv("SMTP_PASSWORD_FILE") == "") {
 		l.fail("SMTP_USERNAME_FILE and SMTP_PASSWORD_FILE must be set together")
 	}
-	if err := message.ValidateAddress(c.From.Address); err != nil {
-		l.fail("MAIL_FROM %w", err)
-	}
-	if err := message.ValidateHeaderText(c.From.Name); err != nil {
-		l.fail("MAIL_FROM_NAME %w", err)
-	} else if len(c.From.Name) > 100 {
-		l.fail("MAIL_FROM_NAME is too long")
-	}
+	return out
 }

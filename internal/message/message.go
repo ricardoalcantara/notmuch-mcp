@@ -40,6 +40,7 @@ type Draft struct {
 // Preview describes a built message completely, except for the attachments'
 // content, which is identified by its hash.
 type Preview struct {
+	Account      string              `json:"account" jsonschema:"The configured account that it will be sent from."`
 	From         string              `json:"from"`
 	To           []string            `json:"to"`
 	Cc           []string            `json:"cc"`
@@ -69,6 +70,7 @@ type Message struct {
 
 // Builder holds what the configuration decides, not the agent.
 type Builder struct {
+	Account       string // only for the preview
 	From          mail.Address
 	MaxBytes      int
 	MaxRecipients int
@@ -125,6 +127,7 @@ func (b Builder) Build(d Draft) (*Message, error) {
 	}
 
 	p := Preview{
+		Account:      b.Account,
 		From:         b.From.Address,
 		To:           append([]string{}, d.To...),
 		Cc:           append([]string{}, d.Cc...),

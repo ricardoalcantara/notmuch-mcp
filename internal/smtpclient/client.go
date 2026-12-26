@@ -45,7 +45,7 @@ type Result struct {
 // recommended by RFC 5321. Some servers relay the message before answering.
 const contentTimeout = 10 * time.Minute
 
-// Client describes the only server that messages go to.
+// Client describes a server that messages go to.
 type Client struct {
 	Host              string
 	Port              int

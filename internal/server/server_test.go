@@ -2,6 +2,7 @@ package server
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/base64"
 	"encoding/json"
@@ -19,6 +20,7 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/ricardoalcantara/notmuch-mcp/internal/config"
+	"github.com/ricardoalcantara/notmuch-mcp/internal/smtpclient"
 	"github.com/ricardoalcantara/notmuch-mcp/internal/smtptest"
 )
 
@@ -62,14 +64,10 @@ func start(t *testing.T, opts smtptest.Options, change func(*config.Config)) *fi
 	now := time.Now()
 	f.now = &now
 	cfg := &config.Config{
-		Send:     true,
-		SMTPHost: "127.0.0.1", SMTPPort: f.smtp.Port, RootCAs: opts.Cert.Pool(),
-		Username: "user", Password: "password", SMTPTimeout: 5 * time.Second,
-		From: mail.Address{Address: "sender@example.com"}, Token: token,
+		Send:            true,
+		Senders:         []config.Sender{account("personal", "sender@example.com", f.smtp, opts)},
+		Token:           token,
 		MaxMessageBytes: 1 << 20, MaxRecipients: 3, MaxSendsPerHour: 3, MaxPendingDrafts: 5,
-	}
-	if opts.Username != "" {
-		cfg.Username, cfg.Password = opts.Username, opts.Password
 	}
 	if change != nil {
 		change(cfg)
@@ -83,6 +81,14 @@ func start(t *testing.T, opts smtptest.Options, change func(*config.Config)) *fi
 	f.http = httptest.NewServer(srv.Handler())
 	t.Cleanup(f.http.Close)
 	return f
+}
+
+// account returns one that sends through s, which was started with opts.
+func account(name, address string, s *smtptest.Server, opts smtptest.Options) config.Sender {
+	return config.Sender{Name: name, From: mail.Address{Address: address}, SMTP: smtpclient.Client{
+		Host: "127.0.0.1", Port: s.Port, ImplicitTLS: opts.ImplicitTLS, RootCAs: opts.Cert.Pool(),
+		Username: cmp.Or(opts.Username, "user"), Password: cmp.Or(opts.Password, "password"), Timeout: 5 * time.Second,
+	}}
 }
 
 type bearer struct{ token string }
@@ -130,9 +136,15 @@ func prepare(t *testing.T, cs *mcp.ClientSession, args any) prepareOutput {
 	return out
 }
 
+// send sends from the first account.
 func send(t *testing.T, cs *mcp.ClientSession, id string) (sendOutput, string, bool) {
 	t.Helper()
-	text, isErr := call(t, cs, "send_email", map[string]any{"id": id})
+	return sendFrom(t, cs, id, "sender@example.com")
+}
+
+func sendFrom(t *testing.T, cs *mcp.ClientSession, id, from string) (sendOutput, string, bool) {
+	t.Helper()
+	text, isErr := call(t, cs, "send_email", map[string]any{"id": id, "from": from})
 	var out sendOutput
 	json.Unmarshal([]byte(text), &out)
 	return out, text, isErr
@@ -180,7 +192,7 @@ func TestSendTwiceAtOnce(t *testing.T) {
 	var wg sync.WaitGroup
 	for range 10 {
 		wg.Go(func() {
-			cs.CallTool(context.Background(), &mcp.CallToolParams{Name: "send_email", Arguments: map[string]any{"id": id}})
+			cs.CallTool(context.Background(), &mcp.CallToolParams{Name: "send_email", Arguments: map[string]any{"id": id, "from": "sender@example.com"}})
 		})
 	}
 	wg.Wait()
@@ -308,7 +320,7 @@ func TestClientDisconnectsWhileSending(t *testing.T) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		cs.CallTool(ctx, &mcp.CallToolParams{Name: "send_email", Arguments: map[string]any{"id": id}})
+		cs.CallTool(ctx, &mcp.CallToolParams{Name: "send_email", Arguments: map[string]any{"id": id, "from": "sender@example.com"}})
 	}()
 	waitFor(t, func() bool { return slices.Contains(f.smtp.Commands(), "DATA") })
 	cancel()
@@ -321,10 +333,8 @@ func TestClientDisconnectsWhileSending(t *testing.T) {
 // The SDK does not pass a disconnection on today; this holds even if it does.
 func TestCancelledCallStillSends(t *testing.T) {
 	cert := smtptest.Issued(t, nil)
-	smtp := smtptest.Start(t, smtptest.Options{Cert: cert})
-	srv := New(&config.Config{Send: true,
-		SMTPHost: "127.0.0.1", SMTPPort: smtp.Port, RootCAs: cert.Pool(), Username: "user", Password: "password",
-		SMTPTimeout: 5 * time.Second, From: mail.Address{Address: "sender@example.com"},
+	opts := smtptest.Options{Cert: cert}
+	srv := New(&config.Config{Send: true, Senders: []config.Sender{account("personal", "sender@example.com", smtptest.Start(t, opts), opts)},
 		MaxMessageBytes: 1 << 20, MaxRecipients: 1, MaxSendsPerHour: 1, MaxPendingDrafts: 1,
 	}, "test", slog.New(slog.DiscardHandler))
 	_, p, err := srv.prepare(context.Background(), nil, prepareInput{To: []string{"to@example.com"}, Subject: "s", Text: "t"})
@@ -333,7 +343,7 @@ func TestCancelledCallStillSends(t *testing.T) {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	if r, out, err := srv.send(ctx, nil, sendInput{ID: p.ID}); err != nil || r != nil || out.Status != "accepted_by_server" {
+	if r, out, err := srv.send(ctx, nil, sendInput{ID: p.ID, From: "sender@example.com"}); err != nil || r != nil || out.Status != "accepted_by_server" {
 		t.Fatalf("%+v %+v %v", r, out, err)
 	}
 }
@@ -367,8 +377,14 @@ func TestToolDescriptions(t *testing.T) {
 		json.Unmarshal(schema, &s)
 		switch tool.Name {
 		case "send_email":
-			if !strings.Contains(tool.Description, "explicitly approved") || len(s.Properties) != 1 || s.Properties["id"] == nil {
-				t.Errorf("%s: %s %s", tool.Name, tool.Description, schema)
+			if !strings.Contains(tool.Description, "explicitly approved") || !strings.Contains(tool.Description, "never changes the account") {
+				t.Errorf("%s: %s", tool.Name, tool.Description)
+			}
+			// Some clients let the user edit a call that has a recipient, a subject
+			// and a text before they approve it, so there must be nothing else.
+			slices.Sort(s.Required)
+			if len(s.Properties) != 2 || !slices.Equal(s.Required, []string{"from", "id"}) {
+				t.Errorf("%s: %s", tool.Name, schema)
 			}
 			if tool.Annotations.ReadOnlyHint || tool.Annotations.IdempotentHint || !*tool.Annotations.DestructiveHint {
 				t.Errorf("annotations = %+v", tool.Annotations)
@@ -470,7 +486,8 @@ func TestHostAndOrigin(t *testing.T) {
 }
 
 func TestLogsNeverHaveSecretsOrContent(t *testing.T) {
-	f := start(t, smtptest.Options{Username: "sentinel-user", Password: "sentinel-password", RejectRcpt: "sentinel-refused@example.com"}, nil)
+	f := start(t, smtptest.Options{Username: "sentinel-user", Password: "sentinel-password", RejectRcpt: "sentinel-refused@example.com"},
+		func(c *config.Config) { c.Senders[0].Name = "sentinel-account" })
 	cs := f.connect(t)
 	args := map[string]any{
 		"to": []string{"sentinel-to@example.com"}, "bcc": []string{"sentinel-bcc@example.com"},
@@ -486,7 +503,12 @@ func TestLogsNeverHaveSecretsOrContent(t *testing.T) {
 	args["subject"] = "sentinel-subject\r\nBcc: x@example.com"
 	call(t, cs, "prepare_email", args)
 	call(t, cs, "prepare_email", map[string]any{"subject": 1, "text": "sentinel-text", "sentinel-field": 1})
-	call(t, cs, "send_email", map[string]any{"id": "sentinel-id"})
+	args["account"] = "sentinel-other"
+	call(t, cs, "prepare_email", args)
+	call(t, cs, "send_email", map[string]any{"id": "sentinel-id", "from": "sentinel-from@example.com"})
+	args["to"], args["subject"] = []string{"sentinel-to@example.com"}, "sentinel-subject"
+	delete(args, "account")
+	sendFrom(t, cs, prepare(t, cs, args).ID, "sentinel-from@example.com")
 	req, _ := http.NewRequest("GET", f.http.URL+"/sentinel-path", nil)
 	req.Header.Set("Authorization", "Bearer sentinel-wrong-token")
 	if resp, err := http.DefaultClient.Do(req); err == nil {
@@ -494,7 +516,7 @@ func TestLogsNeverHaveSecretsOrContent(t *testing.T) {
 	}
 
 	logs := f.logs.String()
-	for _, want := range []string{"email prepared", "email rejected", "send finished", "send refused", "unauthorized request", `"smtp_code":550`} {
+	for _, want := range []string{"email prepared", "email rejected", "send finished", "send refused", "another sender", "unauthorized request", `"smtp_code":550`} {
 		if !strings.Contains(logs, want) {
 			t.Errorf("the log has no %q:\n%s", want, logs)
 		}

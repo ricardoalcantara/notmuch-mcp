@@ -253,12 +253,73 @@ func TestEndToEnd(t *testing.T) {
 		t.Errorf("%d messages before send_email", n)
 	}
 	var sent struct{ Status string }
-	call(t, cs, "send_email", map[string]any{"id": prepared.ID}, &sent)
+	call(t, cs, "send_email", map[string]any{"id": prepared.ID, "from": "sender@example.com"}, &sent)
 	if n := len(smtp.Messages()); n != 1 || sent.Status != "accepted_by_server" {
 		t.Errorf("%d messages, %+v", n, sent)
 	}
 	if logs := stop(); runtime.GOOS != "windows" && !strings.Contains(logs, "shutting down") {
 		t.Errorf("log:\n%s", logs)
+	}
+}
+
+// withSenders replaces the only account to send from by two, each with its own
+// server and credentials. The first one trusts the system's authorities, which
+// here are only the one of its server, and the second one trusts its own file.
+func withSenders(t *testing.T, dir string, env map[string]string) (personal, bridge *smtptest.Server, both map[string]string) {
+	t.Helper()
+	system, own := smtptest.Issued(t, nil), smtptest.SelfSigned(t)
+	personal = smtptest.Start(t, smtptest.Options{Cert: system, ImplicitTLS: true, Username: "first", Password: "first-password"})
+	bridge = smtptest.Start(t, smtptest.Options{Cert: own, Username: "second", Password: "second-password"})
+	secrets := dir
+	if os.Getenv("E2E_IMAGE") != "" {
+		secrets = "/files"
+	}
+	accounts, err := json.Marshal(map[string]any{"accounts": []any{
+		map[string]any{"name": "personal", "host": "127.0.0.1", "port": personal.Port, "tls": "tls", "from": "me@example.com",
+			"username_file": secrets + "/first_username", "password_file": secrets + "/first_password"},
+		map[string]any{"name": "bridge", "host": "127.0.0.1", "port": bridge.Port, "tls": "starttls", "from": "me@example.org", "ca_file": secrets + "/own.pem",
+			"username_file": secrets + "/second_username", "password_file": secrets + "/second_password"},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, content := range map[string]string{"system.pem": string(system.CAPEM), "own.pem": string(own.CAPEM), "smtp-accounts.json": string(accounts),
+		"first_username": "first\n", "first_password": "first-password\n", "second_username": "second\n", "second_password": "second-password\n"} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	env = with(without(env, "SMTP_", "MAIL_"), "SMTP_ACCOUNTS_FILE", "DIR/smtp-accounts.json")
+	return personal, bridge, with(env, "SSL_CERT_FILE", "DIR/system.pem")
+}
+
+// Prepare and send from two accounts of the same process.
+func TestTwoSendersEndToEnd(t *testing.T) {
+	_, dir, env, url := setup(t)
+	personal, bridge, env := withSenders(t, dir, without(env, "NOTMUCH_"))
+	cs, _ := run(t, program(t, dir, nmtest.NewMaildir(t), env), url)
+	for account, tc := range map[string]struct {
+		server *smtptest.Server
+		from   string
+	}{"personal": {personal, "me@example.com"}, "bridge": {bridge, "me@example.org"}} {
+		var prepared struct {
+			ID      string
+			Preview struct{ Account, From string }
+		}
+		call(t, cs, "prepare_email", map[string]any{"account": account, "to": []string{"to@example.com"}, "subject": "Hi", "text": "Hi"}, &prepared)
+		if prepared.Preview.Account != account || prepared.Preview.From != tc.from || len(tc.server.Messages()) != 0 {
+			t.Errorf("%s: %+v", account, prepared)
+		}
+		var sent struct{ Status string }
+		call(t, cs, "send_email", map[string]any{"id": prepared.ID, "from": tc.from}, &sent)
+		if got := tc.server.Messages(); sent.Status != "accepted_by_server" || len(got) != 1 || got[0].From != tc.from {
+			t.Errorf("%s: %+v, received %+v", account, sent, got)
+		}
+	}
+	r, err := cs.CallTool(context.Background(), &mcp.CallToolParams{Name: "prepare_email",
+		Arguments: map[string]any{"to": []string{"to@example.com"}, "subject": "Hi", "text": "Hi"}})
+	if err != nil || !r.IsError || !strings.Contains(r.Content[0].(*mcp.TextContent).Text, `"personal", "bridge"`) {
+		t.Errorf("without an account: %+v, %v", r, err)
 	}
 }
 
@@ -375,6 +436,7 @@ func TestDoesNotStart(t *testing.T) {
 	_, dir, env, _ := setup(t)
 	empty := nmtest.NewMaildir(t)
 	half := without(env, "SMTP_HOST")
+	_, _, two := withSenders(t, dir, env)
 	for name, tc := range map[string]struct {
 		env  map[string]string
 		want string
@@ -382,6 +444,7 @@ func TestDoesNotStart(t *testing.T) {
 		"without a token":          {without(env, "AUTH_"), "AUTH_TOKEN_FILE"},
 		"with nothing to do":       {without(env, "SMTP_", "MAIL_", "NOTMUCH_"), "nothing to do"},
 		"with half of sending":     {half, "SMTP_HOST"},
+		"with mixed senders":       {with(two, "SMTP_HOST", "127.0.0.1"), "SMTP_ACCOUNTS_FILE cannot be combined with SMTP_HOST"},
 		"with delete and no trash": {with(env, "ALLOW_PERMANENT_DELETE", "true"), "IMAP_ACCOUNTS_FILE is required"},
 		"with trash and no mail":   {with(without(env, "NOTMUCH_"), "IMAP_ACCOUNTS_FILE", "DIR/token"), "NOTMUCH_CONFIG is required"},
 		"without a mail index":     {env, "cannot open the notmuch index"},
