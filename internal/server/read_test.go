@@ -475,6 +475,7 @@ func TestToolsFollowTheConfiguration(t *testing.T) {
 			c.Read, c.NotmuchBin, c.NotmuchMaxProcesses, c.NotmuchTimeout = true, reader.Bin, 1, time.Second
 		}), slices.Concat(sending, reading)},
 		"read and trash": {startReading(t, reader, func(c *config.Config) { c.Trash = true }), slices.Concat(reading, trashing)},
+		"read and sync":  {startReading(t, reader, func(c *config.Config) { c.SyncDir = t.TempDir() }), append([]string{"sync_mail"}, reading...)},
 		"with delete":    {startReading(t, reader, func(c *config.Config) { c.Trash, c.Delete = true, true }), slices.Concat(reading, trashing, deleting)},
 	} {
 		cs := tc.f.connect(t)
@@ -517,6 +518,9 @@ func TestToolsFollowTheConfiguration(t *testing.T) {
 		}
 	}
 	// A tool that is off cannot be called either.
+	if r, err := startReading(t, reader, nil).connect(t).CallTool(context.Background(), &mcp.CallToolParams{Name: "sync_mail"}); err == nil {
+		t.Errorf("sync_mail answered: %+v", r)
+	}
 	trashOnly := startReading(t, reader, func(c *config.Config) { c.Trash = true }).connect(t)
 	if r, err := trashOnly.CallTool(context.Background(), &mcp.CallToolParams{Name: "delete_email", Arguments: map[string]any{"id": "x"}}); err == nil {
 		t.Errorf("delete_email answered: %+v", r)

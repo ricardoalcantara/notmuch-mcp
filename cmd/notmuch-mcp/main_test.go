@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"maps"
+	"math/rand/v2"
 	"net"
 	"net/http"
 	"os"
@@ -22,6 +24,7 @@ import (
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
+	"github.com/ricardoalcantara/notmuch-mcp/internal/hosttest"
 	"github.com/ricardoalcantara/notmuch-mcp/internal/imaptest"
 	"github.com/ricardoalcantara/notmuch-mcp/internal/nmtest"
 	"github.com/ricardoalcantara/notmuch-mcp/internal/smtptest"
@@ -58,8 +61,11 @@ func program(t *testing.T, dir string, store *nmtest.Store, env map[string]strin
 			"--security-opt", "no-new-privileges", "--user", "12345:23456", "-v", dir + ":/files:ro"}
 		for k, v := range env {
 			run = append(run, "-e", k+"="+strings.ReplaceAll(v, "DIR", "/files"))
-			if k == "NOTMUCH_CONFIG" {
+			switch k {
+			case "NOTMUCH_CONFIG":
 				run = append(run, "-v", store.Dir+":/mail:ro")
+			case "SYNC_DIR":
+				run = append(run, "-v", strings.ReplaceAll(v, "DIR", dir)+":"+strings.ReplaceAll(v, "DIR", "/files"))
 			}
 		}
 		return exec.Command("docker", append(append(run, image), args...)...)
@@ -120,6 +126,21 @@ func mailStore(t *testing.T) *nmtest.Store {
 	return s
 }
 
+// freePort returns one that nothing else takes before the server starts: it is
+// below the range that systems use for connections and for port 0.
+func freePort(t *testing.T) string {
+	t.Helper()
+	for range 100 {
+		port := strconv.Itoa(20000 + rand.IntN(10000))
+		if l, err := net.Listen("tcp", "127.0.0.1:"+port); err == nil {
+			l.Close()
+			return port
+		}
+	}
+	t.Fatal("no free port")
+	return ""
+}
+
 func setup(t *testing.T) (*smtptest.Server, string, map[string]string, string) {
 	t.Helper()
 	cert := smtptest.SelfSigned(t)
@@ -132,12 +153,7 @@ func setup(t *testing.T) (*smtptest.Server, string, map[string]string, string) {
 			t.Fatal(err)
 		}
 	}
-	l, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	port := strconv.Itoa(l.Addr().(*net.TCPAddr).Port)
-	l.Close()
+	port := freePort(t)
 	return smtp, dir, map[string]string{
 		"SMTP_HOST": "127.0.0.1", "SMTP_PORT": strconv.Itoa(smtp.Port), "SMTP_TLS": "starttls", "SMTP_CA_FILE": "DIR/ca.pem",
 		"SMTP_USERNAME_FILE": "DIR/username", "SMTP_PASSWORD_FILE": "DIR/password", "AUTH_TOKEN_FILE": "DIR/token",
@@ -392,6 +408,64 @@ func TestDeleteEndToEnd(t *testing.T) {
 	}
 }
 
+// withSync adds a folder shared with the host. Anyone can write in it, because
+// the image runs as another user.
+func withSync(t *testing.T, dir string, env map[string]string) (string, map[string]string) {
+	t.Helper()
+	shared := filepath.Join(dir, "sync")
+	if err := errors.Join(os.Mkdir(shared, 0o700), os.Chmod(shared, 0o777)); err != nil {
+		t.Fatal(err)
+	}
+	return shared, with(env, "SYNC_DIR", "DIR/sync")
+}
+
+func TestSyncEndToEnd(t *testing.T) {
+	_, dir, env, url := setup(t)
+	shared, env := withSync(t, dir, without(env, "SMTP_", "MAIL_"))
+	cs, stop := run(t, program(t, dir, mailStore(t), env), url)
+	host := &hosttest.Host{T: t, Dir: shared, Takes: time.Second, Result: "success"}
+	quit, done := make(chan struct{}), make(chan struct{})
+	go func() { defer close(done); host.Serve(quit) }()
+	var result struct{ Status string }
+	call(t, cs, "sync_mail", nil, &result)
+	if result.Status != "synced" {
+		t.Errorf("%+v", result)
+	}
+	call(t, cs, "sync_mail", nil, &result)
+	if result.Status != "already_synced" || host.Syncs.Load() != 1 {
+		t.Errorf("%+v after %d syncs", result, host.Syncs.Load())
+	}
+	close(quit)
+	<-done
+
+	// A call that waits does not keep the server from stopping.
+	if err := os.Remove(filepath.Join(shared, "status")); err != nil {
+		t.Fatal(err)
+	}
+	waiting := make(chan struct{})
+	go func() {
+		defer close(waiting)
+		if r, err := cs.CallTool(context.Background(), &mcp.CallToolParams{Name: "sync_mail"}); err == nil && !r.IsError {
+			t.Errorf("%+v", r)
+		}
+	}()
+	for range 200 {
+		if _, err := os.Lstat(filepath.Join(shared, "request")); err == nil {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	start := time.Now()
+	stop()
+	<-waiting
+	if took := time.Since(start); took > 10*time.Second {
+		t.Errorf("stopped after %v", took)
+	}
+	if _, err := os.Lstat(filepath.Join(shared, "request")); err != nil {
+		t.Errorf("the request: %v", err)
+	}
+}
+
 func without(env map[string]string, prefixes ...string) map[string]string {
 	env = maps.Clone(env)
 	maps.DeleteFunc(env, func(name, _ string) bool {
@@ -404,6 +478,7 @@ func TestReadingAndSendingAreIndependent(t *testing.T) {
 	_, dir, env, url := setup(t)
 	store := mailStore(t)
 	_, all := withTrash(t, dir, store, env)
+	_, withSync := withSync(t, dir, without(env, "SMTP_", "MAIL_"))
 	for name, tc := range map[string]struct {
 		env  map[string]string
 		want string
@@ -411,6 +486,7 @@ func TestReadingAndSendingAreIndependent(t *testing.T) {
 		"only read":      {without(env, "SMTP_", "MAIL_"), "read_email read_thread search_email"},
 		"only send":      {without(env, "NOTMUCH_"), "prepare_email send_email"},
 		"read and trash": {without(all, "SMTP_", "MAIL_"), "prepare_trash read_email read_thread search_email trash_email"},
+		"read and sync":  {withSync, "read_email read_thread search_email sync_mail"},
 		"with delete":    {with(without(all, "SMTP_", "MAIL_"), "ALLOW_PERMANENT_DELETE", "true"), "delete_email prepare_delete prepare_trash read_email read_thread search_email trash_email"},
 		"everything":     {all, "prepare_email prepare_trash read_email read_thread search_email send_email trash_email"},
 	} {
@@ -437,6 +513,7 @@ func TestDoesNotStart(t *testing.T) {
 	empty := nmtest.NewMaildir(t)
 	half := without(env, "SMTP_HOST")
 	_, _, two := withSenders(t, dir, env)
+	_, sync := withSync(t, dir, without(env, "SMTP_", "MAIL_"))
 	for name, tc := range map[string]struct {
 		env  map[string]string
 		want string
@@ -447,6 +524,8 @@ func TestDoesNotStart(t *testing.T) {
 		"with mixed senders":       {with(two, "SMTP_HOST", "127.0.0.1"), "SMTP_ACCOUNTS_FILE cannot be combined with SMTP_HOST"},
 		"with delete and no trash": {with(env, "ALLOW_PERMANENT_DELETE", "true"), "IMAP_ACCOUNTS_FILE is required"},
 		"with trash and no mail":   {with(without(env, "NOTMUCH_"), "IMAP_ACCOUNTS_FILE", "DIR/token"), "NOTMUCH_CONFIG is required"},
+		"with sync and no mail":    {without(sync, "NOTMUCH_"), "NOTMUCH_CONFIG is required, because SYNC_DIR"},
+		"with a bad sync folder":   {with(env, "SYNC_DIR", "DIR/token"), "SYNC_DIR must be a folder"},
 		"without a mail index":     {env, "cannot open the notmuch index"},
 		"with a missing config":    {with(env, "NOTMUCH_CONFIG", "DIR/nope"), "NOTMUCH_CONFIG"},
 	} {

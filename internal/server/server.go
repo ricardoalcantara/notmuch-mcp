@@ -15,6 +15,7 @@ import (
 
 	"github.com/ricardoalcantara/notmuch-mcp/internal/config"
 	"github.com/ricardoalcantara/notmuch-mcp/internal/draft"
+	"github.com/ricardoalcantara/notmuch-mcp/internal/mailsync"
 	"github.com/ricardoalcantara/notmuch-mcp/internal/message"
 	"github.com/ricardoalcantara/notmuch-mcp/internal/nm"
 	"github.com/ricardoalcantara/notmuch-mcp/internal/smtpclient"
@@ -102,6 +103,7 @@ type Server struct {
 	drafts  *draft.Store[outgoing]
 	senders []*sender
 	index   *nm.Client
+	syncer  *mailsync.Syncer // nil without SYNC_DIR
 	trash   *draft.Store[trashList]
 	erasing *draft.Store[trashList] // apart from trash, so that an id of one is worthless for the other
 	movers  map[string]*trash.Mover // by account
@@ -112,6 +114,9 @@ func New(cfg *config.Config, version string, log *slog.Logger) *Server {
 	s := &Server{cfg: cfg, version: version, log: log, now: time.Now}
 	if cfg.Read {
 		s.index = nm.NewClient(nm.NewCLI(cfg.NotmuchBin, cfg.NotmuchConfig, cfg.NotmuchMaxProcesses))
+	}
+	if cfg.SyncDir != "" {
+		s.syncer = mailsync.New(cfg.SyncDir)
 	}
 	now := func() time.Time { return s.now() }
 	if cfg.Trash {
@@ -194,6 +199,9 @@ func (s *Server) mcpServer() *mcp.Server {
 		&mcp.ServerOptions{Instructions: strings.Join(instructions, "\n\n")})
 	if s.cfg.Read {
 		s.addReadTools(ms)
+	}
+	if s.syncer != nil {
+		s.addSyncTool(ms)
 	}
 	if s.cfg.Send {
 		s.addSendTools(ms)
@@ -317,12 +325,14 @@ func (s *Server) send(ctx context.Context, _ *mcp.CallToolRequest, in sendInput)
 	return notAccepted(out)
 }
 
-func notAccepted(out sendOutput) (*mcp.CallToolResult, sendOutput, error) {
+// notAccepted returns out as an error, so that no agent takes it for a success.
+func notAccepted[Out any](out Out) (*mcp.CallToolResult, Out, error) {
+	var none Out
 	text, err := json.Marshal(out)
 	if err != nil {
-		return nil, sendOutput{}, err
+		return nil, none, err
 	}
-	return &mcp.CallToolResult{IsError: true, Content: []mcp.Content{&mcp.TextContent{Text: string(text)}}}, sendOutput{}, nil
+	return &mcp.CallToolResult{IsError: true, Content: []mcp.Content{&mcp.TextContent{Text: string(text)}}}, none, nil
 }
 
 // shortID identifies a draft in the log without revealing a usable id.

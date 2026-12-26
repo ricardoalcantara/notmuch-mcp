@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"crypto/sha256"
 	"crypto/subtle"
 	"io"
@@ -31,7 +32,7 @@ func (s *Server) Handler() http.Handler {
 	if len(s.cfg.AllowedHosts) > 0 {
 		endpoint = s.allowHosts(endpoint)
 	}
-	endpoint = http.NewCrossOriginProtection().Handler(endpoint)
+	endpoint = keepConnection(http.NewCrossOriginProtection().Handler(endpoint))
 
 	private := http.NewServeMux()
 	private.Handle("/mcp", endpoint)
@@ -40,6 +41,26 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /health", func(w http.ResponseWriter, _ *http.Request) { io.WriteString(w, "ok\n") })
 	mux.Handle("/", s.requireToken(private))
 	return mux
+}
+
+type connectionKey struct{}
+
+// keepConnection lets a tool notice that its client left. The context that the
+// SDK gives to a tool has the values of the request, but does not end with it.
+func keepConnection(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), connectionKey{}, r.Context())))
+	})
+}
+
+// whileConnected returns a copy of the context of a tool that also ends when
+// the client leaves. It is only for tools that can be interrupted.
+func whileConnected(ctx context.Context) (context.Context, context.CancelFunc) {
+	ctx, cancel := context.WithCancel(ctx)
+	if connection, ok := ctx.Value(connectionKey{}).(context.Context); ok {
+		context.AfterFunc(connection, cancel)
+	}
+	return ctx, cancel
 }
 
 func (s *Server) requireToken(next http.Handler) http.Handler {

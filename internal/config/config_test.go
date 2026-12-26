@@ -198,6 +198,45 @@ func TestHalfConfigurationIsAnError(t *testing.T) {
 	}
 }
 
+func TestSyncFolder(t *testing.T) {
+	fakeNotmuch(t)
+	env := baseEnv(t)
+	env["NOTMUCH_CONFIG"], env["SYNC_DIR"] = write(t, "notmuch-config", ""), ""
+	if c, err := load(env); err != nil || c.SyncDir != "" {
+		t.Errorf("without it: %+v, %v", c, err)
+	}
+	dir := t.TempDir()
+	env["SYNC_DIR"] = dir
+	if c, err := load(env); err != nil || c.SyncDir != dir {
+		t.Errorf("%+v, %v", c, err)
+	}
+	if list, err := os.ReadDir(dir); err != nil || len(list) != 0 {
+		t.Errorf("files left in the folder: %v %v", list, err)
+	}
+	t.Chdir(filepath.Dir(dir))
+	env["SYNC_DIR"] = filepath.Base(dir)
+	if c, err := load(env); err != nil || c.SyncDir != dir {
+		t.Errorf("relative: %+v, %v", c, err)
+	}
+
+	closed := t.TempDir()
+	os.Chmod(closed, 0o500)
+	for name, path := range map[string]string{"missing": filepath.Join(dir, "missing"), "a file": write(t, "file", ""), "read-only": closed} {
+		if name == "read-only" && os.Getuid() == 0 {
+			continue
+		}
+		env["SYNC_DIR"] = path
+		if _, err := load(env); err == nil || !strings.Contains(err.Error(), "SYNC_DIR must be a folder") {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+	env["SYNC_DIR"] = dir
+	delete(env, "NOTMUCH_CONFIG")
+	if _, err := load(env); err == nil || !strings.Contains(err.Error(), "NOTMUCH_CONFIG is required, because SYNC_DIR") {
+		t.Errorf("without reading: %v", err)
+	}
+}
+
 func TestRejectsBadReading(t *testing.T) {
 	fakeNotmuch(t)
 	for name, tc := range map[string]struct{ variable, value, want string }{

@@ -29,6 +29,10 @@ services:
       # Reading
       NOTMUCH_CONFIG: /etc/notmuch-config
 
+      # Synchronizing on request (needs reading): uncomment this and the volume
+      # below. The host needs a service that answers; see the README.
+      # SYNC_DIR: /sync
+
       # Trash (needs reading): uncomment to let the agent move email to the
       # trash, and see imap-accounts.example.json.
       # IMAP_ACCOUNTS_FILE: /secrets/imap-accounts.json
@@ -52,3 +56,6 @@ services:
       - ./secrets:/secrets:ro
       # Reading
       - ${MAIL_DIR:?}:/mail:ro
+      # Synchronizing on request. The user of the container must be able to
+      # write in this folder of the host.
+      # - /var/lib/notmuch-more/sync:/sync

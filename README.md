@@ -2,9 +2,10 @@
 
 An [MCP](https://modelcontextprotocol.io) server that lets an AI agent search and read email in a [notmuch](https://notmuchmail.org) index, send email through any SMTP server, such as [Proton Mail Bridge](https://proton.me/mail/bridge), and move email to the trash, or delete it for good, over IMAP.
 
-Reading and sending are independent: configure either one or both. The trash is off unless you configure it, and needs reading. Permanent deletion is off even then, until you allow it. Only the tools that are configured exist.
+Reading and sending are independent: configure either one or both. The trash is off unless you configure it, and needs reading. Permanent deletion is off even then, until you allow it. The same goes for the tool that asks for a synchronization. Only the tools that are configured exist.
 
 - **Reading never changes anything.** The server only runs `notmuch search`, `show` and `count`, and works with the mail and the index mounted read-only.
+- **Synchronizing is only a request.** `sync_mail` leaves a file for the host, which runs the synchronization that it already has. The server cannot run it, and the agent cannot choose anything about it.
 - **Sending takes two steps**, so that a person sees every email first: `prepare_email` returns a complete preview with an id, and `send_email` takes that id and the sender, and sends exactly what was previewed.
 - **Removing also takes two steps.** `prepare_trash` lists the emails with an id, and `trash_email` takes only that id and moves exactly those emails to the trash of their account. The local mail stays mounted read-only.
 - **Permanent deletion is separate, and off by default.** It has its own tools, `prepare_delete` and `delete_email`, its own ids and its own limits. An id that was approved for the trash cannot delete anything for good.
@@ -40,6 +41,23 @@ Takes a `message_id`, and returns the same fields for that message. If the text 
 Many emails have a plain text and an HTML version, and the plain text is the one returned. When there is also an HTML version, the answer has `html_version_available`. Some senders write only a notice in the plain text; to read the other version, converted to plain text, set `html_version` to `true`.
 
 An email that only has HTML is converted to plain text, with the address of each link next to it. Nothing is ever loaded from the internet. Dates are in UTC.
+
+### `sync_mail`
+
+Exists only with `SYNC_DIR`. It takes no arguments. It asks the host to synchronize the mail now, and waits for up to 2 minutes. It is meant for an email that should have arrived and is not in the search, not for every search. See [Synchronizing on request](#synchronizing-on-request) for what the host needs.
+
+| Result | Meaning |
+|---|---|
+| `synced` | A synchronization that started after the call ended well. |
+| `already_synced` | The last one started less than a minute ago and ended well, so no other was requested. |
+| `failed` | It ended without success. `detail` has the result that the host gave. |
+| `still_running` | It did not end in time, and goes on by itself. |
+| `no_answer` | Nothing on the host has taken the request, which stays there. |
+| `unknown_result` | The host took the request, but did not say how the synchronization went. |
+
+All but `no_answer` and `unknown_result` have `started_at`, and `finished_at` if it ended. Mail providers limit connections, so there is at most one request at a time, and none if the last synchronization started less than a minute ago and has ended, whether it went well or not. If one is already running, it may have missed the email, so the request is for the next one, which starts right after.
+
+If the client disconnects, only the wait ends. Your MCP client may need a tool timeout longer than 2 minutes.
 
 ### `prepare_email`
 
@@ -127,7 +145,7 @@ Whether a provider keeps backups of what was deleted is beyond this server.
 
 Everything is set by environment variables. Secrets are read from files, once, when the server starts.
 
-Setting `NOTMUCH_CONFIG` turns reading on. Setting any variable of the sending tables turns sending on, and any of the trash table turns the trash on. Half a configuration is an error: the server does not start, and says what is missing. It does not start with neither reading nor sending, or if the index cannot be opened.
+Setting `NOTMUCH_CONFIG` turns reading on. Setting any variable of the sending tables turns sending on, any of the trash table turns the trash on, and `SYNC_DIR` turns synchronizing on. Half a configuration is an error: the server does not start, and says what is missing. It does not start with neither reading nor sending, or if the index cannot be opened.
 
 **General**
 
@@ -146,6 +164,12 @@ Setting `NOTMUCH_CONFIG` turns reading on. Setting any variable of the sending t
 | `NOTMUCH_TIMEOUT_SECONDS` | `20` | For a whole call, including the wait for other calls. |
 | `NOTMUCH_MAX_PROCESSES` | `4` | notmuch processes at the same time. |
 | `MAX_TEXT_CHARS` | `40000` | Characters of text in one answer. |
+
+**Synchronizing** (needs reading)
+
+| Variable | Default | |
+|---|---|---|
+| `SYNC_DIR` | none | Folder shared with the host, which the server must be able to write in. Setting it offers `sync_mail`. |
 
 **Sending**
 
@@ -251,6 +275,20 @@ Edit both files first. Reading, trash and sending are marked in `compose.yaml`; 
 
 The image is Debian 13 with notmuch 0.39. It runs without root and without capabilities, and with a read-only file system except for `/tmp`. To use another notmuch configuration, mount it over `/etc/notmuch-config`.
 
+### Synchronizing on request
+
+The server cannot start your synchronization. It leaves a note for the host in a shared folder, exactly like the **Sync** button of [notmuch-more](https://github.com/ricardoalcantara/notmuch-more#sync-button), and both can share the same folder:
+
+1. The server writes the file `request`, unless there is already one.
+2. Something on the host sees it, deletes it, and runs the synchronization. When it starts, and again when it ends, it replaces the file `status`, which has three lines: `started=` and `finished=`, in Unix time, and `result=`, which is `success` or another word with `a-z`, `0-9` and `-`. At the start only `started` changes.
+3. The server waits for a synchronization that started after the call to end.
+
+notmuch-more has [ready-made systemd units](https://github.com/ricardoalcantara/notmuch-more/tree/main/contrib/systemd) for the host, with the steps to install them in its README. If they are already there for the website, only the folder is missing. In `compose.yaml`, uncomment `SYNC_DIR` and its volume. It is the only folder that the server can write in, apart from `/tmp`, and it must be writable by the user of the container.
+
+What the synchronization does is up to your host. `sync_mail` tells the agent that it only downloads email, and therefore needs no confirmation. If yours also sends local changes to the provider, take that into account.
+
+The server and the host must have the same clock, which is always so for a container.
+
 ### With the binary
 
 Each release has archives for Linux and Windows (amd64) and a `checksums.txt`. With the variables above in the environment, run `notmuch-mcp`. Or build it with Go 1.27:
@@ -301,6 +339,7 @@ Any MCP client that supports Streamable HTTP and custom headers works. For examp
 - **The token travels in clear text over plain HTTP.** Keep the server on localhost or a private network, or put a reverse proxy with HTTPS in front of it and add its name to `ALLOWED_HOSTS`.
 - Anyone with the token can read all the email in the index, send email from any configured account, and move email to the trash, within the limits. With `ALLOW_PERMANENT_DELETE`, that includes deleting email for good.
 - Line breaks and control characters are rejected in every value that becomes a header. Text direction overrides and the invisible Unicode copies of ASCII are rejected in the whole email, so that the preview does not look different from what is sent.
+- With `SYNC_DIR`, anyone with the token can also start synchronizations, one after another at most, and none within a minute of the start of the last one that ended. The server treats `status` as untrusted: it reads only a small regular file, never through a link, and takes from it only two times and one word.
 - Logs have events, sizes, counts, durations, the start of the id of a prepared email or list and SMTP codes. They never have searches, addresses, accounts, folders, subjects, bodies, attachments, passwords or the token.
 - A search is passed to notmuch as a single argument after `--`, without a shell. notmuch gets none of the variables or secrets of the server, and never decrypts anything.
 - The server never sends the IMAP commands `EXPUNGE` and `CLOSE`, which would also delete for good the emails that something else had marked as deleted. It uses `MOVE`, or `COPY` followed by `UID EXPUNGE` of the single email that was copied. With a server that supports neither MOVE nor UIDPLUS, it moves nothing. Permanent deletion always needs UIDPLUS.
@@ -315,6 +354,7 @@ Any MCP client that supports Streamable HTTP and custom headers works. For examp
 - Dates in searches, such as `date:today`, use the time zone of the machine or container, which is UTC in the image.
 - An email without a Message-ID cannot be moved to the trash. The same goes for one that the server does not find by its Message-ID, which happens with some old emails at some providers.
 - With a provider that shows labels as folders, moving one copy can move the others too. Those are then reported as `not_moved`, because they are no longer in their folder.
+- `sync_mail` can miss the end of a synchronization that takes less than a second and starts right after another one. It then answers `still_running`, never `synced`.
 - Prepared emails and lists and the hourly counts live in memory. Restarting the server discards them, and it must run as a single process.
 - Recipients are plain ASCII addresses: no display names and no internationalized addresses.
 - There is no way to cancel a prepared email or list. Nothing happens by itself, and it disappears when it expires.
@@ -325,7 +365,7 @@ Any MCP client that supports Streamable HTTP and custom headers works. For examp
 go test -race ./...
 ```
 
-The tests use invented messages, fake SMTP and IMAP servers on 127.0.0.1 and certificates created on the spot. No email leaves the machine. The tests that need the real notmuch are skipped if it is not installed, and fail in CI. To run the end-to-end test against the container image (Linux):
+The tests use invented messages, fake SMTP and IMAP servers on 127.0.0.1, a fake host for the synchronization and certificates created on the spot. No email leaves the machine. The tests that need the real notmuch are skipped if it is not installed, and fail in CI. To run the end-to-end test against the container image (Linux):
 
 ```sh
 docker build -t notmuch-mcp:test .

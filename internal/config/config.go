@@ -18,6 +18,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/ricardoalcantara/notmuch-mcp/internal/mailsync"
 	"github.com/ricardoalcantara/notmuch-mcp/internal/message"
 	"github.com/ricardoalcantara/notmuch-mcp/internal/smtpclient"
 	"github.com/ricardoalcantara/notmuch-mcp/internal/trash"
@@ -27,7 +28,8 @@ const minTokenLength = 32
 
 // Setting any variable of a group turns it on, and then the group must be
 // complete: half a configuration is an error, never a tool that is silently
-// missing. Reading and sending are independent, and the trash needs reading.
+// missing. Reading and sending are independent. The trash and the
+// synchronization need reading.
 // Deleting for good needs the trash and its own explicit permission.
 var (
 	// senderVariables describe a single account, and SMTP_ACCOUNTS_FILE has any
@@ -54,6 +56,8 @@ type Config struct {
 
 	MaxDeletePerRequest int
 	MaxDeletePerHour    int
+
+	SyncDir string // folder shared with the host, to ask it for a sync; empty for no such tool, and implies Read if set
 
 	NotmuchBin          string // absolute path
 	NotmuchConfig       string // absolute path
@@ -224,6 +228,9 @@ func Load(getenv func(string) string) (*Config, error) {
 		}
 		l.trash(c, name)
 	}
+	if dir := getenv("SYNC_DIR"); dir != "" {
+		l.sync(c, dir)
+	}
 	if !c.Read && !c.Send {
 		l.fail("there is nothing to do: set NOTMUCH_CONFIG to read email, SMTP_ACCOUNTS_FILE or SMTP_HOST and the other SMTP variables to send it, or both")
 	}
@@ -253,6 +260,18 @@ func (l *loader) read(c *Config, because string) {
 	}
 	if c.NotmuchBin, err = exec.LookPath("notmuch"); err != nil {
 		l.fail("reading email needs the notmuch program: %w", err)
+	}
+}
+
+func (l *loader) sync(c *Config, dir string) {
+	if !c.Read {
+		l.fail("NOTMUCH_CONFIG is required, because SYNC_DIR is set: a synchronization is only useful to read email")
+	}
+	var err error
+	if c.SyncDir, err = filepath.Abs(dir); err != nil {
+		l.fail("SYNC_DIR: %w", err)
+	} else if err := mailsync.Check(dir); err != nil {
+		l.fail("SYNC_DIR must be a folder that this server can write in: %w", err)
 	}
 }
 
