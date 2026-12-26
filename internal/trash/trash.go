@@ -1,6 +1,7 @@
-// Package trash moves emails to the trash of their IMAP account. It never
-// deletes: an email that cannot be moved safely stays where it is. It never
-// tries twice, and reports honestly what is known about each email.
+// Package trash moves emails to the trash of their IMAP account, and can also
+// delete them for good from there. An email that cannot be moved safely stays
+// where it is, and one that cannot be deleted safely stays in the trash. It
+// never tries twice, and reports honestly what is known about each email.
 package trash
 
 import (
@@ -130,21 +131,42 @@ type Mover struct {
 	account Account
 	timeout time.Duration
 	turn    chan struct{}
+	// How long to wait for a deleted email to leave the folder that has
+	// everything, and how often to look.
+	settle, every time.Duration
 }
 
 // New returns a Mover. The timeout is for each network operation.
 func New(a Account, timeout time.Duration) *Mover {
-	return &Mover{account: a, timeout: timeout, turn: make(chan struct{}, 1)}
+	return &Mover{account: a, timeout: timeout, turn: make(chan struct{}, 1), settle: 60 * time.Second, every: 5 * time.Second}
 }
+
+// purpose is what a session does with the emails.
+type purpose struct {
+	forGood bool
+	failed  Status // of an email that stays where it is
+	prefix  string // of the reason
+}
+
+var (
+	toTrash = purpose{false, NotMoved, "Not moved: "}
+	forGood = purpose{true, NotDeleted, "Not deleted: "}
+)
+
+func (p purpose) no(why string) Result { return Result{p.failed, p.prefix + why} }
 
 // Move makes a single attempt to move each email to the trash, and returns a
 // result for each one, in the same order.
 func (m *Mover) Move(ctx context.Context, emails []Email) []Result {
+	return m.run(ctx, emails, toTrash)
+}
+
+func (m *Mover) run(ctx context.Context, emails []Email, p purpose) []Result {
 	results := make([]Result, len(emails))
-	set := func(which []int, status Status, detail string) {
+	set := func(which []int, r Result) {
 		for _, i := range which {
 			if results[i].Status == "" {
-				results[i] = Result{status, detail}
+				results[i] = r
 			}
 		}
 	}
@@ -156,12 +178,12 @@ func (m *Mover) Move(ctx context.Context, emails []Email) []Result {
 	case m.turn <- struct{}{}:
 		defer func() { <-m.turn }()
 	case <-ctx.Done():
-		set(all, NotMoved, "Not moved: another request is using this account, and it took too long.")
+		set(all, p.no("another request is using this account, and it took too long."))
 		return results
 	}
-	s, err := m.connect(ctx)
+	s, err := m.connect(ctx, p)
 	if err != nil {
-		set(all, NotMoved, "Not moved: "+describe(err))
+		set(all, p.no(describe(err)))
 		return results
 	}
 	defer s.close()
@@ -177,9 +199,12 @@ func (m *Mover) Move(ctx context.Context, emails []Email) []Result {
 	}
 	for _, folder := range order {
 		if s.moveFolder(folder, emails, byFolder[folder], set); s.lost {
-			set(all, NotMoved, "Not moved: the connection failed before this email was tried.")
+			set(all, p.no("the connection failed before this email was tried."))
 			break
 		}
+	}
+	if p.forGood {
+		s.confirm(ctx, emails, results, m.settle, m.every)
 	}
 	return results
 }
@@ -192,10 +217,12 @@ type session struct {
 	unwatch func() bool
 	folders []folder
 	trash   string // as named by the server
-	lost    bool   // the connection failed
+	all     string // the folder that has every email, if the server marks one
+	purpose purpose
+	lost    bool // the connection failed
 }
 
-func (m *Mover) connect(ctx context.Context) (*session, error) {
+func (m *Mover) connect(ctx context.Context, p purpose) (*session, error) {
 	a := &m.account
 	config, err := tlsconf.New(a.Host, a.RootCAs, a.SkipHostnameCheck)
 	if err != nil {
@@ -206,7 +233,7 @@ func (m *Mover) connect(ctx context.Context) (*session, error) {
 	if err != nil {
 		return nil, fmt.Errorf("could not connect to the IMAP server: %w", err)
 	}
-	s := &session{conn: conn, timeout: m.timeout, unwatch: context.AfterFunc(ctx, func() { conn.Close() })}
+	s := &session{conn: conn, timeout: m.timeout, purpose: p, unwatch: context.AfterFunc(ctx, func() { conn.Close() })}
 	if err := s.start(a, config); err != nil {
 		s.close()
 		return nil, err
@@ -236,6 +263,9 @@ func (s *session) start(a *Account, config *tls.Config) error {
 	// Ask again: what the server supports can change after the login.
 	if err := s.do(func() error { _, err := s.client.Capability().Wait(); return err }); err != nil {
 		return fmt.Errorf("could not ask the IMAP server what it supports: %w", err)
+	}
+	if s.purpose.forGood && !s.client.Caps().Has(imap.CapUIDPlus) {
+		return errors.New("the IMAP server does not support UIDPLUS, and without it other emails of the trash could be deleted")
 	}
 	if caps := s.client.Caps(); !caps.Has(imap.CapMove) && !caps.Has(imap.CapUIDPlus) {
 		return errors.New("the IMAP server supports neither MOVE nor UIDPLUS, and without them other emails could be deleted")
@@ -288,6 +318,9 @@ func (s *session) findFolders(trash string) error {
 				if strings.EqualFold(string(attr), string(imap.MailboxAttrTrash)) {
 					marked = append(marked, l.Mailbox)
 				}
+				if strings.EqualFold(string(attr), string(imap.MailboxAttrAll)) {
+					s.all = l.Mailbox
+				}
 			}
 			s.folders = append(s.folders, f)
 		}
@@ -325,23 +358,19 @@ func (s *session) find(local string) (string, error) {
 
 // moveFolder moves the emails that are in one folder. It leaves without a
 // result the ones that were not tried because the connection failed.
-func (s *session) moveFolder(local string, emails []Email, which []int, set func([]int, Status, string)) {
+func (s *session) moveFolder(local string, emails []Email, which []int, set func([]int, Result)) {
 	name, err := s.find(local)
 	if err != nil {
-		set(which, NotMoved, "Not moved: could not tell which folder it is in: "+describe(err))
+		set(which, s.purpose.no("could not tell which folder it is in: "+describe(err)))
 		return
 	}
 	if name == s.trash {
-		set(which, NotMoved, "Not moved: it is already in the trash.")
+		set(which, s.purpose.no("it is already in the trash."))
 		return
 	}
-	var selected *imap.SelectData
-	if err := s.do(func() (err error) { selected, err = s.client.Select(name, nil).Wait(); return err }); err != nil {
-		set(which, NotMoved, "Not moved: could not open the folder: "+describe(err))
-		return
-	}
-	if selected.ReadOnly {
-		set(which, NotMoved, "Not moved: the server says that the folder is read-only.")
+	numbering, err := s.open(name)
+	if err != nil {
+		set(which, s.purpose.no(describe(err)))
 		return
 	}
 
@@ -358,13 +387,28 @@ func (s *session) moveFolder(local string, emails []Email, which []int, set func
 	for _, e := range order {
 		uids, err := s.locate(e, len(same[e]))
 		if err != nil {
-			set(same[e], NotMoved, "Not moved: "+describe(err))
+			set(same[e], s.purpose.no(describe(err)))
 		}
 		for n, uid := range uids {
-			r := s.move(uid)
-			set(same[e][n:n+1], r.Status, r.Detail)
+			r, at := s.move(uid)
+			if s.purpose.forGood && r.Status == Moved {
+				r = s.erase(e, at)
+			}
+			set(same[e][n:n+1], r)
 			if s.lost {
-				break
+				return
+			}
+			if !s.purpose.forGood {
+				continue
+			}
+			// The trash may be open now. The UIDs that are left are only good
+			// if the folder is still numbered the same way.
+			if again, err := s.open(name); err != nil {
+				set(which, s.purpose.no(describe(err)))
+				return
+			} else if again != numbering {
+				set(which, s.purpose.no("the server renumbered the folder meanwhile."))
+				return
 			}
 		}
 		if s.lost {
@@ -373,49 +417,24 @@ func (s *session) moveFolder(local string, emails []Email, which []int, set func
 	}
 }
 
+// open opens a folder to change it, and returns its UIDVALIDITY.
+func (s *session) open(name string) (uint32, error) {
+	var selected *imap.SelectData
+	if err := s.do(func() (err error) { selected, err = s.client.Select(name, nil).Wait(); return err }); err != nil {
+		return 0, fmt.Errorf("could not open the folder: %w", err)
+	}
+	if selected.ReadOnly {
+		return 0, errors.New("the server says that the folder is read-only")
+	}
+	return selected.UIDValidity, nil
+}
+
 // locate finds the want emails of the open folder that are e, or fails.
 func (s *session) locate(e Email, want int) ([]imap.UID, error) {
-	var candidates imap.UIDSet
-	err := s.do(func() error {
-		data, err := s.client.UIDSearch(&imap.SearchCriteria{Header: []imap.SearchCriteriaHeaderField{{Key: "Message-ID", Value: e.ID}}}, nil).Wait()
-		if err == nil {
-			candidates, _ = data.All.(imap.UIDSet)
-		}
-		return err
-	})
-	if err != nil {
-		return nil, fmt.Errorf("could not search the folder: %w", err)
-	}
-	uids, ok := candidates.Nums()
-	if !ok || len(uids) > maxCandidates {
-		return nil, errors.New("too many emails of the folder have this Message-ID")
-	}
-	var found []imap.UID
-	sameID := 0
-	if len(uids) > 0 {
-		// Peek: looking at an email must not mark it as read.
-		section := &imap.FetchItemBodySection{Specifier: imap.PartSpecifierHeader, HeaderFields: headerFields, Peek: true}
-		err := s.do(func() error {
-			messages, err := s.client.Fetch(candidates, &imap.FetchOptions{UID: true, BodySection: []*imap.FetchItemBodySection{section}}).Collect()
-			for _, m := range messages {
-				if m.UID == 0 || len(m.BodySection) != 1 {
-					continue
-				}
-				h := ParseHeader(m.BodySection[0].Bytes)
-				if strings.Contains(h.MessageID, "<"+e.ID+">") {
-					sameID++
-				}
-				if h == e.Header && h.HasID(e.ID) {
-					found = append(found, m.UID)
-				}
-			}
-			return err
-		})
-		if err != nil {
-			return nil, fmt.Errorf("could not check the email on the server: %w", err)
-		}
-	}
+	found, sameID, err := s.search(e)
 	switch {
+	case err != nil:
+		return nil, err
 	case len(found) == want:
 		return found, nil
 	case len(found) > 0:
@@ -426,47 +445,146 @@ func (s *session) locate(e Email, want int) ([]imap.UID, error) {
 	return nil, errors.New("it is not in the folder, or the server does not find it by its Message-ID; it may have been moved already")
 }
 
+// search finds the emails of the open folder that are e, and counts the ones
+// that have its Message-ID.
+func (s *session) search(e Email) (found []imap.UID, sameID int, err error) {
+	var candidates imap.UIDSet
+	err = s.do(func() error {
+		data, err := s.client.UIDSearch(&imap.SearchCriteria{Header: []imap.SearchCriteriaHeaderField{{Key: "Message-ID", Value: e.ID}}}, nil).Wait()
+		if err == nil {
+			candidates, _ = data.All.(imap.UIDSet)
+		}
+		return err
+	})
+	if err != nil {
+		return nil, 0, fmt.Errorf("could not search the folder: %w", err)
+	}
+	uids, ok := candidates.Nums()
+	if !ok || len(uids) > maxCandidates {
+		return nil, 0, errors.New("too many emails of the folder have this Message-ID")
+	}
+	if len(uids) == 0 {
+		return nil, 0, nil
+	}
+	headers, err := s.headers(candidates)
+	if err != nil {
+		return nil, 0, err
+	}
+	for _, uid := range uids {
+		h, ok := headers[uid]
+		if !ok {
+			continue
+		}
+		if strings.Contains(h.MessageID, "<"+e.ID+">") {
+			sameID++
+		}
+		if e.is(h) {
+			found = append(found, uid)
+		}
+	}
+	return found, sameID, nil
+}
+
+// is reports whether h is the header of the email that the user approved.
+func (e *Email) is(h Header) bool { return h == e.Header && h.HasID(e.ID) }
+
+// headers reads the header of emails of the open folder. The ones that do not
+// exist are left out.
+func (s *session) headers(uids imap.UIDSet) (map[imap.UID]Header, error) {
+	// Peek: looking at an email must not mark it as read.
+	section := &imap.FetchItemBodySection{Specifier: imap.PartSpecifierHeader, HeaderFields: headerFields, Peek: true}
+	out := map[imap.UID]Header{}
+	err := s.do(func() error {
+		messages, err := s.client.Fetch(uids, &imap.FetchOptions{UID: true, BodySection: []*imap.FetchItemBodySection{section}}).Collect()
+		for _, m := range messages {
+			if m.UID != 0 && len(m.BodySection) == 1 {
+				out[m.UID] = ParseHeader(m.BodySection[0].Bytes)
+			}
+		}
+		return err
+	})
+	if err != nil {
+		return nil, fmt.Errorf("could not check the email on the server: %w", err)
+	}
+	return out, nil
+}
+
 const mayRepeat = " The email may be in its folder, in the trash or in both. Look there before trying again. Cause: "
 
+// place is where an email is in the trash. The zero value is unknown.
+type place struct {
+	numbering uint32 // UIDVALIDITY
+	uid       imap.UID
+}
+
+// destination reads a COPYUID, which must be about uid and nothing else.
+func destination(uid imap.UID, numbering uint32, from, to imap.NumSet) place {
+	single := func(set imap.NumSet) imap.UID {
+		if set, ok := set.(imap.UIDSet); ok && len(set) == 1 && set[0].Start == set[0].Stop {
+			return set[0].Start
+		}
+		return 0
+	}
+	if at := single(to); at != 0 && numbering != 0 && single(from) == uid {
+		return place{numbering, at}
+	}
+	return place{}
+}
+
 // move moves a single email of the open folder.
-func (s *session) move(uid imap.UID) Result {
+func (s *session) move(uid imap.UID) (Result, place) {
 	set := imap.UIDSetNum(uid)
+	var at place
 	// Without MOVE, the library's Move copies, marks and expunges without
 	// waiting to know if the copy worked, so that case is handled below.
 	if s.client.Caps().Has(imap.CapMove) {
-		err := s.do(func() error { _, err := s.client.Move(set, s.trash).Wait(); return err })
+		err := s.do(func() error {
+			data, err := s.client.Move(set, s.trash).Wait()
+			if err == nil {
+				at = destination(uid, data.UIDValidity, data.SourceUIDs, data.DestUIDs)
+			}
+			return err
+		})
 		switch {
 		case err == nil:
-			return Result{Moved, "Moved to the trash."}
+			return Result{Moved, "Moved to the trash."}, at
 		case refused(err):
-			return Result{NotMoved, "Not moved: the server refused: " + describe(err)}
+			return s.purpose.no("the server refused: " + describe(err)), at
 		}
-		return Result{Unknown, "Unknown result: the connection failed during the move." + mayRepeat + describe(err)}
+		return Result{Unknown, "Unknown result: the connection failed during the move." + mayRepeat + describe(err)}, at
 	}
 	if !s.client.Caps().Has(imap.CapUIDPlus) {
-		return Result{NotMoved, "Not moved: the server cannot move emails safely."}
+		return s.purpose.no("the server cannot move emails safely."), at
 	}
 
 	for _, step := range []struct {
 		do     func() error
 		failed string
 	}{
-		{func() error { _, err := s.client.Copy(set, s.trash).Wait(); return err },
-			"Not moved: the server refused to copy it to the trash: "},
 		{func() error {
-			flags := &imap.StoreFlags{Op: imap.StoreFlagsAdd, Silent: true, Flags: []imap.Flag{imap.FlagDeleted}}
-			return s.client.Store(set, flags, nil).Close()
-		}, "Not moved: there is a copy in the trash, but the server refused to remove the original: "},
+			data, err := s.client.Copy(set, s.trash).Wait()
+			if err == nil {
+				at = destination(uid, data.UIDValidity, data.SourceUIDs, data.DestUIDs)
+			}
+			return err
+		}, "the server refused to copy it to the trash: "},
+		{func() error { return s.markDeleted(set) },
+			"there is a copy in the trash, but the server refused to remove the original: "},
 		{func() error { return s.client.UIDExpunge(set).Close() },
-			"Not moved: there is a copy in the trash, but the original is still in its folder, marked as deleted: "},
+			"there is a copy in the trash, but the original is still in its folder, marked as deleted: "},
 	} {
 		if err := s.do(step.do); refused(err) {
-			return Result{NotMoved, step.failed + describe(err)}
+			return s.purpose.no(step.failed + describe(err)), at
 		} else if err != nil {
-			return Result{Unknown, "Unknown result: the connection failed during the move." + mayRepeat + describe(err)}
+			return Result{Unknown, "Unknown result: the connection failed during the move." + mayRepeat + describe(err)}, at
 		}
 	}
-	return Result{Moved, "Moved to the trash."}
+	return Result{Moved, "Moved to the trash."}, at
+}
+
+func (s *session) markDeleted(set imap.UIDSet) error {
+	flags := &imap.StoreFlags{Op: imap.StoreFlagsAdd, Silent: true, Flags: []imap.Flag{imap.FlagDeleted}}
+	return s.client.Store(set, flags, nil).Close()
 }
 
 // describe makes an error, which may quote the server, fit on one short line.

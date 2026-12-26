@@ -34,7 +34,8 @@ func startTrash(t *testing.T, store *nmtest.Store, hook func(string) imaptest.Ac
 	a.now = &now
 	cfg := &config.Config{Read: true, NotmuchBin: store.Bin, NotmuchConfig: store.Config, NotmuchTimeout: 20 * time.Second,
 		NotmuchMaxProcesses: 4, MaxTextChars: 2000, Token: token,
-		Trash: true, IMAPTimeout: 5 * time.Second, MaxTrashPerRequest: 5, MaxTrashPerHour: 8}
+		Trash: true, IMAPTimeout: 5 * time.Second, MaxTrashPerRequest: 5, MaxTrashPerHour: 8,
+		Delete: true, MaxDeletePerRequest: 3, MaxDeletePerHour: 4}
 	for _, name := range []string{"one", "two"} {
 		opts := imaptest.Options{Cert: smtptest.SelfSigned(t), Caps: "MOVE UIDPLUS"}
 		if name == "two" {

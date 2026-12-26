@@ -83,6 +83,7 @@ type Server struct {
 	smtp    *smtpclient.Client
 	index   *nm.Client
 	trash   *draft.Store[trashList]
+	erasing *draft.Store[trashList] // apart from trash, so that an id of one is worthless for the other
 	movers  map[string]*trash.Mover // by account
 }
 
@@ -94,13 +95,19 @@ func New(cfg *config.Config, version string, log *slog.Logger) *Server {
 	}
 	now := func() time.Time { return s.now() }
 	if cfg.Trash {
-		s.trash = draft.New[trashList](draft.Options{
-			TTL:             draftTTL,
-			MaxPerHour:      cfg.MaxTrashPerHour,
-			MaxPending:      maxPendingTrash,
-			MaxPendingBytes: maxPendingTrashBytes,
-			Now:             now,
-		})
+		lists := func(perHour int) *draft.Store[trashList] {
+			return draft.New[trashList](draft.Options{
+				TTL:             draftTTL,
+				MaxPerHour:      perHour,
+				MaxPending:      maxPendingTrash,
+				MaxPendingBytes: maxPendingTrashBytes,
+				Now:             now,
+			})
+		}
+		s.trash = lists(cfg.MaxTrashPerHour)
+		if cfg.Delete {
+			s.erasing = lists(cfg.MaxDeletePerHour)
+		}
 		s.movers = map[string]*trash.Mover{}
 		for _, a := range cfg.Accounts {
 			s.movers[a.Name] = trash.New(a, cfg.IMAPTimeout)
@@ -146,6 +153,9 @@ func (s *Server) Sweep(ctx context.Context) {
 			if s.cfg.Trash {
 				s.trash.Sweep()
 			}
+			if s.cfg.Delete {
+				s.erasing.Sweep()
+			}
 		}
 	}
 }
@@ -161,7 +171,10 @@ func (s *Server) mcpServer() *mcp.Server {
 	if s.cfg.Trash {
 		instructions = append(instructions, trashInstructions)
 	}
-	ms := mcp.NewServer(&mcp.Implementation{Name: "notmuch-mcp", Title: "Search, read, send and trash email", Version: s.version},
+	if s.cfg.Delete {
+		instructions = append(instructions, deleteInstructions)
+	}
+	ms := mcp.NewServer(&mcp.Implementation{Name: "notmuch-mcp", Title: "Search, read, send and remove email", Version: s.version},
 		&mcp.ServerOptions{Instructions: strings.Join(instructions, "\n\n")})
 	if s.cfg.Read {
 		s.addReadTools(ms)
@@ -171,6 +184,9 @@ func (s *Server) mcpServer() *mcp.Server {
 	}
 	if s.cfg.Trash {
 		s.addTrashTools(ms)
+	}
+	if s.cfg.Delete {
+		s.addDeleteTools(ms)
 	}
 	return ms
 }

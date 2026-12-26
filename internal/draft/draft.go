@@ -1,5 +1,5 @@
 // Package draft keeps what was prepared (an email to send, or a list of emails
-// to move to the trash) in memory until it is used once or expires, and limits
+// to remove) in memory until it is used once or expires, and limits
 // how much is used per hour.
 package draft
 

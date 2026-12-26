@@ -281,6 +281,41 @@ func TestTrashConfiguration(t *testing.T) {
 	}
 }
 
+func TestDeleteConfiguration(t *testing.T) {
+	env := trashEnv(t, nil)
+	for _, v := range []string{"", "false"} {
+		env["ALLOW_PERMANENT_DELETE"] = v
+		if c, err := load(env); err != nil || c.Delete {
+			t.Errorf("%q: %v", v, err)
+		}
+	}
+	for _, name := range []string{"MAX_DELETE_PER_REQUEST", "MAX_DELETE_PER_HOUR"} {
+		env[name] = "5"
+		if _, err := load(env); err == nil || !strings.Contains(err.Error(), "ALLOW_PERMANENT_DELETE must be true, because "+name) {
+			t.Errorf("only %s: %v", name, err)
+		}
+		delete(env, name)
+	}
+	env["ALLOW_PERMANENT_DELETE"] = "true"
+	if c, err := load(env); err != nil || !c.Delete || c.MaxDeletePerRequest != 10 || c.MaxDeletePerHour != 20 {
+		t.Errorf("%+v, %v", c, err)
+	}
+	env["MAX_DELETE_PER_HOUR"] = "5"
+	if _, err := load(env); err == nil || !strings.Contains(err.Error(), "MAX_DELETE_PER_REQUEST must not be larger") {
+		t.Errorf("limits: %v", err)
+	}
+	delete(env, "MAX_DELETE_PER_HOUR")
+	env["ALLOW_PERMANENT_DELETE"] = "yes please"
+	if _, err := load(env); err == nil || !strings.Contains(err.Error(), "ALLOW_PERMANENT_DELETE") {
+		t.Errorf("not a boolean: %v", err)
+	}
+	env["ALLOW_PERMANENT_DELETE"] = "true"
+	delete(env, "IMAP_ACCOUNTS_FILE")
+	if _, err := load(env); err == nil || !strings.Contains(err.Error(), "IMAP_ACCOUNTS_FILE is required, because ALLOW_PERMANENT_DELETE") {
+		t.Errorf("without accounts: %v", err)
+	}
+}
+
 func TestRejectsBadAccount(t *testing.T) {
 	for name, tc := range map[string]struct {
 		change func(a map[string]any)

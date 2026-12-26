@@ -54,7 +54,7 @@ type trashCopy struct {
 	From      string `json:"from,omitempty"`
 	Date      string `json:"date,omitempty" jsonschema:"In UTC. Absent when the email has none."`
 	Subject   string `json:"subject,omitempty"`
-	Problem   string `json:"problem,omitempty" jsonschema:"Why this copy cannot be moved. It is not part of what the id covers."`
+	Problem   string `json:"problem,omitempty" jsonschema:"Why this copy is left out. It is not part of what the id covers."`
 }
 
 type prepareTrashOutput struct {
@@ -112,62 +112,88 @@ func (s *Server) addTrashTools(ms *mcp.Server) {
 }
 
 func (s *Server) prepareTrash(ctx context.Context, in prepareTrashInput) (prepareTrashOutput, int, error) {
-	fail := func(err error) (prepareTrashOutput, int, error) { return prepareTrashOutput{}, 0, err }
-	tooMany := limitError(fmt.Sprintf("at most %d emails can be moved at once, and each copy counts", s.cfg.MaxTrashPerRequest))
-	if len(in.MessageIDs) == 0 {
-		return fail(inputError("message_ids is required"))
-	}
-	if len(in.MessageIDs) > s.cfg.MaxTrashPerRequest {
-		return fail(tooMany)
-	}
-	if in.Account != "" && s.movers[in.Account] == nil {
-		return fail(inputError("account must be one of those that prepare_trash returns"))
-	}
-	out := prepareTrashOutput{Emails: []trashCopy{}}
-	var list trashList
-	bytes := 0
-	for i, id := range in.MessageIDs {
-		if !nm.ValidMsgID(id) {
-			return fail(inputError("message_ids must be values returned by read_thread"))
-		}
-		if slices.Contains(in.MessageIDs[:i], id) {
-			continue
-		}
-		items, err := s.copies(ctx, id, s.cfg.MaxTrashPerRequest-len(out.Emails))
-		if errors.Is(err, errTooManyCopies) {
-			return fail(tooMany)
-		} else if err != nil {
-			return fail(err)
-		}
-		matched := false
-		for _, item := range items {
-			if item.file != "" && (in.Account != "" && item.shown.Account != in.Account || in.Folder != "" && item.shown.Folder != line(in.Folder, maxLineChars)) {
-				continue
-			}
-			matched = true
-			out.Emails = append(out.Emails, item.shown)
-			if item.shown.Problem == "" {
-				list.items = append(list.items, item)
-				h := item.email.Header
-				bytes += 1000 + 2*(len(h.From)+len(h.Subject)) + len(h.Date) + 3*len(id)
-			}
-		}
-		if !matched {
-			out.Emails = append(out.Emails, trashCopy{MessageID: mail.CleanLine(id), Problem: "It has no copy in this account and folder."})
-		}
-	}
-	if out.ToMove = len(list.items); out.ToMove == 0 {
-		out.NextStep = "Nothing can be moved, so there is no id. Tell the user why."
-		return out, len(out.Emails), nil
-	}
-	id, expires, err := s.trash.Add(&list, bytes, len(list.items))
+	l, err := s.list(ctx, in.MessageIDs, in.Account, in.Folder, s.cfg.MaxTrashPerRequest, false)
 	if err != nil {
-		return fail(limitError("too many lists are waiting; use one or wait for them to expire"))
+		return prepareTrashOutput{}, 0, err
+	}
+	out := prepareTrashOutput{ToMove: len(l.items), Emails: l.shown, NextStep: "Nothing can be moved, so there is no id. Tell the user why."}
+	if out.ToMove > 0 {
+		if out.ID, out.ExpiresAt, err = l.keep(s.trash); err != nil {
+			return prepareTrashOutput{}, 0, err
+		}
+		out.NextStep = "Nothing was moved. Show the user this whole list and call trash_email only if they explicitly approve it."
+	}
+	return out, len(out.Emails), nil
+}
+
+// listed is a list that was made for the user to approve.
+type listed struct {
+	trashList             // what can be removed
+	shown     []trashCopy // every copy
+	bytes     int
+}
+
+// keep stores the list until the user approves it.
+func (l *listed) keep(in *draft.Store[trashList]) (string, *time.Time, error) {
+	id, expires, err := in.Add(&l.trashList, l.bytes, len(l.items))
+	if err != nil {
+		return "", nil, limitError("too many lists are waiting; use one or wait for them to expire")
 	}
 	expires = expires.UTC().Truncate(time.Second)
-	out.ID, out.ExpiresAt = id, &expires
-	out.NextStep = "Nothing was moved. Show the user this whole list and call trash_email only if they explicitly approve it."
-	return out, len(out.Emails), nil
+	return id, &expires, nil
+}
+
+// list finds the copies of the messages, in one account and folder if they are
+// given. With together, a copy that has a problem keeps the other copies of its
+// account from being removed.
+func (s *Server) list(ctx context.Context, ids []string, account, folder string, limit int, together bool) (*listed, error) {
+	tooMany := limitError(fmt.Sprintf("at most %d emails can be removed at once, and each copy counts", limit))
+	if len(ids) == 0 {
+		return nil, inputError("message_ids is required")
+	}
+	if len(ids) > limit {
+		return nil, tooMany
+	}
+	if account != "" && s.movers[account] == nil {
+		return nil, inputError("account must be one of those that this tool returns")
+	}
+	l := &listed{shown: []trashCopy{}}
+	for i, id := range ids {
+		if !nm.ValidMsgID(id) {
+			return nil, inputError("message_ids must be values returned by read_thread")
+		}
+		if slices.Contains(ids[:i], id) {
+			continue
+		}
+		items, err := s.copies(ctx, id, limit-len(l.shown))
+		if errors.Is(err, errTooManyCopies) {
+			return nil, tooMany
+		} else if err != nil {
+			return nil, err
+		}
+		items = slices.DeleteFunc(items, func(item trashItem) bool {
+			return item.file != "" && (account != "" && item.shown.Account != account || folder != "" && item.shown.Folder != line(folder, maxLineChars))
+		})
+		if len(items) == 0 {
+			l.shown = append(l.shown, trashCopy{MessageID: mail.CleanLine(id), Problem: "It has no copy in this account and folder."})
+		}
+		troubled := map[string]bool{}
+		for _, item := range items {
+			troubled[item.shown.Account] = troubled[item.shown.Account] || item.shown.Problem != ""
+		}
+		for _, item := range items {
+			if together && item.shown.Problem == "" && troubled[item.shown.Account] {
+				item.shown.Problem = "Another copy in this account has a problem, and this one could be the same email."
+			}
+			l.shown = append(l.shown, item.shown)
+			if item.shown.Problem == "" {
+				l.items = append(l.items, item)
+				h := item.email.Header
+				l.bytes += 1000 + 2*(len(h.From)+len(h.Subject)) + len(h.Date) + 3*len(id)
+			}
+		}
+	}
+	return l, nil
 }
 
 var errTooManyCopies = errors.New("too many copies")
@@ -240,19 +266,37 @@ func headerDate(s string) string {
 func (s *Server) trashEmail(ctx context.Context, _ *mcp.CallToolRequest, in trashInput) (*mcp.CallToolResult, trashOutput, error) {
 	list, err := s.trash.Take(in.ID)
 	if err != nil {
-		reason, public := explainTrash(err)
+		reason, public := explainRemoval(err, "prepare_trash", "moved")
 		s.log.Warn("trash refused", "reason", reason)
 		return nil, trashOutput{}, public
 	}
 	start := time.Now()
 	s.log.Info("trash started", "id", shortID(in.ID), "emails", len(list.items))
+	out := trashOutput{Results: s.remove(ctx, list, (*trash.Mover).Move),
+		Note: "Moved emails can still appear in searches and be read until the next synchronization updates the local copy."}
+	for _, r := range out.Results {
+		switch trash.Status(r.Status) {
+		case trash.Moved:
+			out.Moved++
+		case trash.NotMoved:
+			out.NotMoved++
+		default:
+			out.Unknown++
+		}
+	}
+	s.trash.Finish(in.ID, fmt.Sprintf("%d moved, %d not moved, %d with an unknown result", out.Moved, out.NotMoved, out.Unknown))
+	s.log.Info("trash finished", "id", shortID(in.ID), "moved", out.Moved, "not_moved", out.NotMoved, "unknown", out.Unknown, "ms", time.Since(start).Milliseconds())
+	return nil, out, nil
+}
+
+// remove does the work of one account at a time, and returns a result for each
+// item of the list, in the same order.
+func (s *Server) remove(ctx context.Context, list *trashList, do func(*trash.Mover, context.Context, []trash.Email) []trash.Result) []trashResult {
 	// An agent that disconnects must not interrupt a move halfway, because
 	// that would leave its result unknown.
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), maxTrashTime)
 	defer cancel()
-
-	out := trashOutput{Results: make([]trashResult, len(list.items)),
-		Note: "Moved emails can still appear in searches and be read until the next synchronization updates the local copy."}
+	results := make([]trashResult, len(list.items))
 	byAccount := map[string][]int{}
 	for i, item := range list.items {
 		byAccount[item.shown.Account] = append(byAccount[item.shown.Account], i)
@@ -266,34 +310,25 @@ func (s *Server) trashEmail(ctx context.Context, _ *mcp.CallToolRequest, in tras
 		for n, i := range which {
 			emails[n] = list.items[i].email
 		}
-		for n, r := range s.movers[a.Name].Move(ctx, emails) {
+		for n, r := range do(s.movers[a.Name], ctx, emails) {
 			c := list.items[which[n]].shown
-			out.Results[which[n]] = trashResult{MessageID: c.MessageID, Account: c.Account, Folder: c.Folder, Subject: c.Subject, Status: string(r.Status), Detail: r.Detail}
-			switch r.Status {
-			case trash.Moved:
-				out.Moved++
-			case trash.NotMoved:
-				out.NotMoved++
-			default:
-				out.Unknown++
-			}
+			results[which[n]] = trashResult{MessageID: c.MessageID, Account: c.Account, Folder: c.Folder, Subject: c.Subject, Status: string(r.Status), Detail: r.Detail}
 		}
 	}
-	s.trash.Finish(in.ID, fmt.Sprintf("%d moved, %d not moved, %d with an unknown result", out.Moved, out.NotMoved, out.Unknown))
-	s.log.Info("trash finished", "id", shortID(in.ID), "moved", out.Moved, "not_moved", out.NotMoved, "unknown", out.Unknown, "ms", time.Since(start).Milliseconds())
-	return nil, out, nil
+	return results
 }
 
-// explainTrash returns a reason for the log and an error for the agent.
-func explainTrash(err error) (string, error) {
+// explainRemoval returns a reason for the log and an error for the agent. It
+// names the tool that makes a new list, and what would have been done.
+func explainRemoval(err error, prepare, done string) (string, error) {
 	var used *draft.UsedError
 	switch {
 	case errors.As(err, &used):
-		return "used id", errors.New("this id was already used, and nothing new was moved. That attempt: " + cmp.Or(strings.TrimSpace(used.Outcome), "it has not finished"))
+		return "used id", errors.New("this id was already used, and nothing new was " + done + ". That attempt: " + cmp.Or(strings.TrimSpace(used.Outcome), "it has not finished"))
 	case errors.Is(err, draft.ErrExpired):
-		return "expired id", errors.New("this id has expired; call prepare_trash again and ask for a new approval")
+		return "expired id", errors.New("this id has expired; call " + prepare + " again and ask for a new approval")
 	case errors.Is(err, draft.ErrRateLimited):
-		return "hourly limit", errors.New("the hourly limit of emails moved to the trash was reached; nothing was moved and the id is still valid until it expires")
+		return "hourly limit", errors.New("the hourly limit was reached; nothing was " + done + " and the id is still valid until it expires")
 	}
-	return "unknown id", errors.New("there is no list with this id; call prepare_trash again and ask for a new approval")
+	return "unknown id", errors.New("there is no list of " + prepare + " with this id; call " + prepare + " again and ask for a new approval")
 }

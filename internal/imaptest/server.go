@@ -58,6 +58,12 @@ type Options struct {
 	Caps     string
 	Delim    string // default: /
 	Hook     func(command string) Action
+	// CopyUID changes the COPYUID that tells where a message was copied to; an
+	// empty result leaves it out. It is only sent with UIDPLUS.
+	CopyUID func(validity, from, to uint32) string
+	// TaggedCopyUID sends the COPYUID of a MOVE with its final answer, instead
+	// of before it.
+	TaggedCopyUID bool
 }
 
 // The user name and the password that the server accepts. The password needs
@@ -109,8 +115,11 @@ func Start(t testing.TB, opts Options) *Server {
 					c.Close()
 				}()
 				s.count(1)
-				defer s.count(-1)
-				s.serve(c, done)
+				// A client that got the answer to its LOGOUT is gone, even if
+				// this goroutine has not finished.
+				leave := sync.OnceFunc(func() { s.count(-1) })
+				defer leave()
+				s.serve(c, done, leave)
 			})
 		}
 	})
@@ -170,6 +179,15 @@ func (s *Server) Renumber(folder string) {
 	for i, m := range f.Messages {
 		m.UID = uint32(i + 1)
 	}
+}
+
+// Remove takes the messages with this subject out of a folder, as when the
+// provider does it by itself.
+func (s *Server) Remove(folder, subject string) {
+	f := s.Folder(folder, "")
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	f.Messages = slices.DeleteFunc(f.Messages, func(m *Message) bool { return strings.Contains(m.Raw, "\r\nSubject: "+subject+"\r\n") })
 }
 
 // Subjects lists what is in a folder, with a mark on messages that are marked
@@ -253,7 +271,7 @@ func words(s string) []string {
 	return out
 }
 
-func (s *Server) serve(c net.Conn, done <-chan struct{}) {
+func (s *Server) serve(c net.Conn, done <-chan struct{}, leave func()) {
 	config := &tls.Config{Certificates: []tls.Certificate{s.opts.Cert.TLS}}
 	secure := !s.opts.StartTLS
 	if secure {
@@ -309,6 +327,7 @@ func (s *Server) serve(c net.Conn, done <-chan struct{}) {
 			}
 			out.WriteString("\r\n")
 		case name == "LOGOUT":
+			leave()
 			fmt.Fprintf(c, "* BYE bye\r\n%s OK bye\r\n", tag)
 			return
 		case name == "STARTTLS" && !secure && !s.opts.NoTLS:
@@ -461,15 +480,30 @@ func (s *Server) obey(out *strings.Builder, name string, args []string, line str
 		if to == nil {
 			return "NO [TRYCREATE] no such folder"
 		}
+		code := ""
 		for _, m := range slices.Clone(f.Messages) {
 			if in(m) {
-				to.add(m.Raw).Deleted = m.Deleted
+				copied := to.add(m.Raw)
+				copied.Deleted = m.Deleted
+				code = fmt.Sprintf("%d %d %d", to.UIDValidity, m.UID, copied.UID)
+				if s.opts.CopyUID != nil {
+					code = s.opts.CopyUID(to.UIDValidity, m.UID, copied.UID)
+				}
 			}
 		}
+		if code != "" && s.has("UIDPLUS") {
+			code = "[COPYUID " + code + "] "
+		} else {
+			code = ""
+		}
 		if name == "UID MOVE" {
+			if code != "" && !s.opts.TaggedCopyUID {
+				fmt.Fprintf(out, "* OK %smoved\r\n", code)
+				code = ""
+			}
 			remove(in)
 		}
-		return "OK done"
+		return "OK " + code + "done"
 	case name == "UID STORE":
 		for _, m := range f.Messages {
 			if in(m) && strings.Contains(line, `+FLAGS`) && strings.Contains(line, `\Deleted`) {

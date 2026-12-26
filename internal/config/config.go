@@ -4,6 +4,7 @@ package config
 
 import (
 	"bytes"
+	"cmp"
 	"crypto/x509"
 	"encoding/json"
 	"errors"
@@ -26,6 +27,7 @@ const minTokenLength = 32
 // Setting any variable of a group turns it on, and then the group must be
 // complete: half a configuration is an error, never a tool that is silently
 // missing. Reading and sending are independent, and the trash needs reading.
+// Deleting for good needs the trash and its own explicit permission.
 var (
 	sendVariables = []string{"SMTP_HOST", "SMTP_PORT", "SMTP_TLS", "SMTP_CA_FILE", "SMTP_TLS_SKIP_HOSTNAME_CHECK",
 		"SMTP_USERNAME_FILE", "SMTP_PASSWORD_FILE", "SMTP_TIMEOUT_SECONDS", "MAIL_FROM", "MAIL_FROM_NAME",
@@ -40,10 +42,14 @@ type Config struct {
 	Send bool // offer the tools that send; the SMTP settings are valid
 
 	Trash              bool // offer the tools that move email to the trash; implies Read
+	Delete             bool // also offer the tools that delete email for good; implies Trash
 	Accounts           []trash.Account
 	IMAPTimeout        time.Duration
 	MaxTrashPerRequest int
 	MaxTrashPerHour    int
+
+	MaxDeletePerRequest int
+	MaxDeletePerHour    int
 
 	NotmuchBin          string // absolute path
 	NotmuchConfig       string // absolute path
@@ -196,7 +202,19 @@ func Load(getenv func(string) string) (*Config, error) {
 		c.Send = true
 		l.send(c, name)
 	}
-	if name := l.firstSet(trashVariables); name != "" {
+	c.Delete = l.boolean("ALLOW_PERMANENT_DELETE")
+	name := l.firstSet(trashVariables)
+	if c.Delete {
+		name = cmp.Or(name, "ALLOW_PERMANENT_DELETE")
+		c.MaxDeletePerRequest = l.number("MAX_DELETE_PER_REQUEST", 10, 1, 100)
+		c.MaxDeletePerHour = l.number("MAX_DELETE_PER_HOUR", 20, 1, 1000)
+		if c.MaxDeletePerRequest > c.MaxDeletePerHour {
+			l.fail("MAX_DELETE_PER_REQUEST must not be larger than MAX_DELETE_PER_HOUR")
+		}
+	} else if limit := l.firstSet([]string{"MAX_DELETE_PER_REQUEST", "MAX_DELETE_PER_HOUR"}); limit != "" {
+		l.fail("ALLOW_PERMANENT_DELETE must be true, because %s is set", limit)
+	}
+	if name != "" {
 		c.Trash = true
 		if !c.Read {
 			l.fail("NOTMUCH_CONFIG is required, because %s is set: emails are found in the index before they are moved to the trash", name)

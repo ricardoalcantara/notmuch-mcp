@@ -312,6 +312,25 @@ func TestTrashEndToEnd(t *testing.T) {
 	}
 }
 
+// Search, prepare and delete for good.
+func TestDeleteEndToEnd(t *testing.T) {
+	_, dir, env, url := setup(t)
+	store := mailStore(t)
+	imap, env := withTrash(t, dir, store, without(env, "SMTP_", "MAIL_"))
+	cs, _ := run(t, program(t, dir, store, with(env, "ALLOW_PERMANENT_DELETE", "true")), url)
+	imap.Add("Trash", strings.ReplaceAll(billMail, "bill", "older"))
+	var prepared struct{ ID string }
+	call(t, cs, "prepare_delete", map[string]any{"message_ids": []string{"bill@example.com"}}, &prepared)
+	if imap.Subjects("Bills") != "bill" {
+		t.Error("deleted before the approval")
+	}
+	var result struct{ Deleted int }
+	call(t, cs, "delete_email", map[string]any{"id": prepared.ID}, &result)
+	if result.Deleted != 1 || imap.Subjects("Bills") != "" || imap.Subjects("Trash") != "older" {
+		t.Errorf("%+v, %q left, %q in the trash", result, imap.Subjects("Bills"), imap.Subjects("Trash"))
+	}
+}
+
 func without(env map[string]string, prefixes ...string) map[string]string {
 	env = maps.Clone(env)
 	maps.DeleteFunc(env, func(name, _ string) bool {
@@ -331,6 +350,7 @@ func TestReadingAndSendingAreIndependent(t *testing.T) {
 		"only read":      {without(env, "SMTP_", "MAIL_"), "read_email read_thread search_email"},
 		"only send":      {without(env, "NOTMUCH_"), "prepare_email send_email"},
 		"read and trash": {without(all, "SMTP_", "MAIL_"), "prepare_trash read_email read_thread search_email trash_email"},
+		"with delete":    {with(without(all, "SMTP_", "MAIL_"), "ALLOW_PERMANENT_DELETE", "true"), "delete_email prepare_delete prepare_trash read_email read_thread search_email trash_email"},
 		"everything":     {all, "prepare_email prepare_trash read_email read_thread search_email send_email trash_email"},
 	} {
 		cs, stop := run(t, program(t, dir, store, tc.env), url)
@@ -359,12 +379,13 @@ func TestDoesNotStart(t *testing.T) {
 		env  map[string]string
 		want string
 	}{
-		"without a token":        {without(env, "AUTH_"), "AUTH_TOKEN_FILE"},
-		"with nothing to do":     {without(env, "SMTP_", "MAIL_", "NOTMUCH_"), "nothing to do"},
-		"with half of sending":   {half, "SMTP_HOST"},
-		"with trash and no mail": {with(without(env, "NOTMUCH_"), "IMAP_ACCOUNTS_FILE", "DIR/token"), "NOTMUCH_CONFIG is required"},
-		"without a mail index":   {env, "cannot open the notmuch index"},
-		"with a missing config":  {with(env, "NOTMUCH_CONFIG", "DIR/nope"), "NOTMUCH_CONFIG"},
+		"without a token":          {without(env, "AUTH_"), "AUTH_TOKEN_FILE"},
+		"with nothing to do":       {without(env, "SMTP_", "MAIL_", "NOTMUCH_"), "nothing to do"},
+		"with half of sending":     {half, "SMTP_HOST"},
+		"with delete and no trash": {with(env, "ALLOW_PERMANENT_DELETE", "true"), "IMAP_ACCOUNTS_FILE is required"},
+		"with trash and no mail":   {with(without(env, "NOTMUCH_"), "IMAP_ACCOUNTS_FILE", "DIR/token"), "NOTMUCH_CONFIG is required"},
+		"without a mail index":     {env, "cannot open the notmuch index"},
+		"with a missing config":    {with(env, "NOTMUCH_CONFIG", "DIR/nope"), "NOTMUCH_CONFIG"},
 	} {
 		if name == "without a mail index" {
 			if os.Getenv("E2E_IMAGE") == "" {

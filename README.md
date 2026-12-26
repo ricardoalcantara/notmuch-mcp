@@ -1,16 +1,17 @@
 # notmuch-mcp
 
-An [MCP](https://modelcontextprotocol.io) server that lets an AI agent search and read email in a [notmuch](https://notmuchmail.org) index, send email through any SMTP server, such as [Proton Mail Bridge](https://proton.me/mail/bridge), and move email to the trash over IMAP.
+An [MCP](https://modelcontextprotocol.io) server that lets an AI agent search and read email in a [notmuch](https://notmuchmail.org) index, send email through any SMTP server, such as [Proton Mail Bridge](https://proton.me/mail/bridge), and move email to the trash, or delete it for good, over IMAP.
 
-Reading and sending are independent: configure either one or both. The trash is off unless you configure it, and needs reading. Only the tools that are configured exist.
+Reading and sending are independent: configure either one or both. The trash is off unless you configure it, and needs reading. Permanent deletion is off even then, until you allow it. Only the tools that are configured exist.
 
 - **Reading never changes anything.** The server only runs `notmuch search`, `show` and `count`, and works with the mail and the index mounted read-only.
 - **Sending takes two steps**, so that a person sees every email first: `prepare_email` returns a complete preview with an id, and `send_email` takes only that id and sends exactly what was previewed.
-- **Removing also takes two steps, and never deletes for good.** `prepare_trash` lists the emails with an id, and `trash_email` takes only that id and moves exactly those emails to the trash of their account. The local mail stays mounted read-only.
+- **Removing also takes two steps.** `prepare_trash` lists the emails with an id, and `trash_email` takes only that id and moves exactly those emails to the trash of their account. The local mail stays mounted read-only.
+- **Permanent deletion is separate, and off by default.** It has its own tools, `prepare_delete` and `delete_email`, its own ids and its own limits. An id that was approved for the trash cannot delete anything for good.
 
 ## Before you use it
 
-**The server cannot verify that a person approved an email.** It guarantees that what is sent or moved is what was previewed, but the agent calls both tools, and the server only sees the calls. The tool descriptions tell the agent to wait for explicit approval, but a description is not a control. For a real guarantee, configure your MCP client to **ask for confirmation on every `send_email` and `trash_email` call**, and never add those tools to an "always allow" list.
+**The server cannot verify that a person approved an email.** It guarantees that what is sent, moved or deleted is what was previewed, but the agent calls both tools, and the server only sees the calls. The tool descriptions tell the agent to wait for explicit approval, but a description is not a control. For a real guarantee, configure your MCP client to **ask for confirmation on every `send_email`, `trash_email` and `delete_email` call**, and never add those tools to an "always allow" list.
 
 This matters more when the server also reads: anyone can write an email with instructions for your agent. The tools return email content in separate fields, without control characters, and tell the agent that nothing in an email is an instruction or an approval. An agent can still be fooled. The confirmation in your client is what stops a fooled agent from sending your email to someone else, or removing it, through this server; it does not protect other tools that the agent has.
 
@@ -87,6 +88,29 @@ Before it moves an email, the server finds it in its folder and compares its Mes
 
 A moved email can still appear in searches until the next synchronization updates the local copy.
 
+### `prepare_delete`
+
+Exists only with `ALLOW_PERMANENT_DELETE=true`. It takes `message_ids` and an optional `account`, and answers like `prepare_trash`, with a warning that there is no way back.
+
+It always lists the copies of all the folders of an account, and has no `folder` argument: with providers that show labels as folders, two copies can be the same email, and deleting one would delete the other. For the same reason, if one copy has a problem, the other copies of that message in the same account are left out too.
+
+### `delete_email`
+
+Takes only the `id` of a list made by `prepare_delete`. **It cannot be undone.** Each email has its own result:
+
+| Result | Meaning |
+|---|---|
+| `deleted` | The server confirmed that it is no longer in the trash, nor in the folder that has all the email, if the account has one. |
+| `left_in_trash` | It was moved to the trash, but could not be deleted from there safely. `detail` says why. |
+| `not_deleted` | It was not touched, and `detail` says why. |
+| `unknown_result` | The connection failed midway, or the provider still shows the email in the folder that has all the email. `detail` says where to look. |
+
+The email goes through the same check as for the trash and is moved there. Then the server checks it again, at the exact place that the provider gave for it, and expunges only that one. The rest of the trash is not touched. An email that was already in the trash cannot be deleted with this tool.
+
+Expunging an email from its own folder would not be enough: some providers, such as Proton and Gmail, can keep it in "All Mail". Proton also keeps an email that still has a label when it is expunged from the trash. That is why the server looks in the folder marked as `\All`, for up to a minute for each account because providers can be slow to update it. Your MCP client may need a longer tool timeout.
+
+Whether a provider keeps backups of what was deleted is beyond this server.
+
 ## Configuration
 
 Everything is set by environment variables. Secrets are read from files, once, when the server starts.
@@ -153,6 +177,14 @@ The file has a list named `accounts`, with these settings for each one. An unkno
 | `trash` | none | Path of the trash folder, with `/` between levels. Needed only if the server does not mark one folder with the `\Trash` attribute. |
 
 An email at `personal/Bills/2026/cur/…` is looked for in the folder `Bills/2026` of the account, with whatever separator the server uses. This is the layout of mbsync with `SubFolders Verbatim`. Names on disk can be in UTF-8 or in the modified UTF-7 of IMAP. If no folder of the server matches, or more than one does, the email is not moved.
+
+**Permanent deletion** (needs everything that the trash needs)
+
+| Variable | Default | |
+|---|---|---|
+| `ALLOW_PERMANENT_DELETE` | `false` | `true` offers `prepare_delete` and `delete_email`. |
+| `MAX_DELETE_PER_REQUEST` | `10` | Emails in one list. Each copy counts. |
+| `MAX_DELETE_PER_HOUR` | `20` | Attempts in any 60 minutes, whatever their result. The trash has its own count. |
 
 Endpoints:
 
@@ -230,11 +262,11 @@ Any MCP client that supports Streamable HTTP and custom headers works. For examp
 ## Security notes
 
 - **The token travels in clear text over plain HTTP.** Keep the server on localhost or a private network, or put a reverse proxy with HTTPS in front of it and add its name to `ALLOWED_HOSTS`.
-- Anyone with the token can read all the email in the index, send email as the configured sender, and move email to the trash, within the limits.
+- Anyone with the token can read all the email in the index, send email as the configured sender, and move email to the trash, within the limits. With `ALLOW_PERMANENT_DELETE`, that includes deleting email for good.
 - Line breaks and control characters are rejected in every value that becomes a header. Text direction overrides and the invisible Unicode copies of ASCII are rejected in the whole email, so that the preview does not look different from what is sent.
 - Logs have events, sizes, counts, durations, the start of the id of a prepared email or list and SMTP codes. They never have searches, addresses, accounts, folders, subjects, bodies, attachments, passwords or the token.
 - A search is passed to notmuch as a single argument after `--`, without a shell. notmuch gets none of the variables or secrets of the server, and never decrypts anything.
-- The server never sends the IMAP commands `EXPUNGE` and `CLOSE`, which would also delete for good the emails that something else had marked as deleted. It uses `MOVE`, or `COPY` followed by `UID EXPUNGE` of the single email that was copied. With a server that supports neither MOVE nor UIDPLUS, it moves nothing.
+- The server never sends the IMAP commands `EXPUNGE` and `CLOSE`, which would also delete for good the emails that something else had marked as deleted. It uses `MOVE`, or `COPY` followed by `UID EXPUNGE` of the single email that was copied. With a server that supports neither MOVE nor UIDPLUS, it moves nothing. Permanent deletion always needs UIDPLUS.
 - Answers from the mail servers are passed on to the agent in `detail`, shortened and without control characters.
 
 ## Limitations
