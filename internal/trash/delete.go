@@ -12,7 +12,7 @@ import (
 const (
 	Deleted    Status = "deleted"
 	InTrash    Status = "left_in_trash"
-	NotDeleted Status = "not_deleted" // it is where it was
+	NotDeleted Status = "not_deleted" // it was not taken out of its folder
 )
 
 // Delete makes a single attempt to delete each email for good, and returns a

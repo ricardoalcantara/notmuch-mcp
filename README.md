@@ -102,7 +102,7 @@ Takes only the `id` of a list made by `prepare_delete`. **It cannot be undone.**
 |---|---|
 | `deleted` | The server confirmed that it is no longer in the trash, nor in the folder that has all the email, if the account has one. |
 | `left_in_trash` | It was moved to the trash, but could not be deleted from there safely. `detail` says why. |
-| `not_deleted` | It was not touched, and `detail` says why. |
+| `not_deleted` | It was not deleted, and `detail` says why. With labels, it can also mean that deleting another copy already removed this one. |
 | `unknown_result` | The connection failed midway, or the provider still shows the email in the folder that has all the email. `detail` says where to look. |
 
 The email goes through the same check as for the trash and is moved there. Then the server checks it again, at the exact place that the provider gave for it, and expunges only that one. The rest of the trash is not touched. An email that was already in the trash cannot be deleted with this tool.

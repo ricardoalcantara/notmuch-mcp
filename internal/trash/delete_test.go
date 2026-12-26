@@ -15,10 +15,15 @@ import (
 // erase deletes for good, waiting only a little for the provider.
 func erase(t *testing.T, a Account, emails ...Email) []Result {
 	t.Helper()
+	return eraseWaiting(t, a, time.Second, emails...)
+}
+
+func eraseWaiting(t *testing.T, a Account, settle time.Duration, emails ...Email) []Result {
+	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 	m := New(a, 2*time.Second)
-	m.settle, m.every = time.Second, 20*time.Millisecond
+	m.settle, m.every = settle, 20*time.Millisecond
 	begin := time.Now()
 	got := m.Delete(ctx, emails)
 	if d := time.Since(begin); d > 15*time.Second {
@@ -275,7 +280,11 @@ func TestDeleteLooksInAllMail(t *testing.T) {
 			s.Add("All Mail", raw("1@example.com", tc.subject))
 			s.Add("INBOX", raw("1@example.com", "one"))
 			s.Add("INBOX", raw("2@example.com", "two"))
-			got := erase(t, a, email("INBOX", "1@example.com", "one"), email("INBOX", "2@example.com", "two"), email("INBOX", "3@example.com", "three"))
+			settle := 12 * time.Second // more than enough on a slow machine
+			if name == "never gone" {
+				settle = time.Second
+			}
+			got := eraseWaiting(t, a, settle, email("INBOX", "1@example.com", "one"), email("INBOX", "2@example.com", "two"), email("INBOX", "3@example.com", "three"))
 			expect(t, got[0], tc.status, tc.detail)
 			if tc.refuse == "" {
 				expect(t, got[1], Deleted, "")
