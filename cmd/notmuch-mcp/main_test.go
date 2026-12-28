@@ -343,7 +343,7 @@ func TestTwoSendersEndToEnd(t *testing.T) {
 func withTrash(t *testing.T, dir string, store *nmtest.Store, env map[string]string) (*imaptest.Server, map[string]string) {
 	t.Helper()
 	cert := smtptest.SelfSigned(t)
-	imap := imaptest.Start(t, imaptest.Options{Cert: cert, Caps: "MOVE UIDPLUS"})
+	imap := imaptest.Start(t, imaptest.Options{Cert: cert, Caps: "MOVE UIDPLUS", Strict: true})
 	imap.Folder("Trash", `\Trash`)
 	imap.Add("Bills", billMail)
 	secrets, mail := dir, store.Dir

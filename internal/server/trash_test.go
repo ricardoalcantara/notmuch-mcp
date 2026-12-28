@@ -29,6 +29,12 @@ type accounts struct {
 
 func startTrash(t *testing.T, store *nmtest.Store, hook func(string) imaptest.Action, change func(*config.Config)) *accounts {
 	t.Helper()
+	return startTrashWith(t, store, imaptest.Options{Hook: hook}, change)
+}
+
+// startTrashWith takes the options of the server of the second account.
+func startTrashWith(t *testing.T, store *nmtest.Store, second imaptest.Options, change func(*config.Config)) *accounts {
+	t.Helper()
 	a := &accounts{fixture: &fixture{logs: &syncBuffer{}}, store: store, imap: map[string]*imaptest.Server{}}
 	now := time.Now()
 	a.now = &now
@@ -37,10 +43,11 @@ func startTrash(t *testing.T, store *nmtest.Store, hook func(string) imaptest.Ac
 		Trash: true, IMAPTimeout: 5 * time.Second, MaxTrashPerRequest: 5, MaxTrashPerHour: 8,
 		Delete: true, MaxDeletePerRequest: 3, MaxDeletePerHour: 4}
 	for _, name := range []string{"one", "two"} {
-		opts := imaptest.Options{Cert: smtptest.SelfSigned(t), Caps: "MOVE UIDPLUS"}
+		var opts imaptest.Options
 		if name == "two" {
-			opts.Hook = hook
+			opts = second
 		}
+		opts.Cert, opts.Caps = smtptest.SelfSigned(t), "MOVE UIDPLUS"
 		s := imaptest.Start(t, opts)
 		s.Folder("Trash", `\Trash`)
 		a.imap[name] = s
@@ -60,6 +67,29 @@ func startTrash(t *testing.T, store *nmtest.Store, hook func(string) imaptest.Ac
 	a.http = httptest.NewServer(srv.Handler())
 	t.Cleanup(a.http.Close)
 	return a
+}
+
+// The first answer to compare comes from notmuch and the other from the server.
+// Some providers find an email only by its Message-ID with < and >, and do not
+// send single fields as they were written.
+func TestTrashWithStrictProvider(t *testing.T) {
+	t.Parallel()
+	a := startTrashWith(t, nmtest.New(t), imaptest.Options{Strict: true}, nil)
+	for i, id := range []string{"1@example.com", "2@example.com", "3@example.com"} {
+		a.put("two", "INBOX", letter(id, `"Shop, Example" <shop@example.com>`, fmt.Sprintf("=?utf-8?Q?Ol=C3=A1_%d?=", i+1)))
+	}
+	a.store.Index()
+	cs := a.connect(t)
+	p := get[prepareTrashOutput](t, cs, "prepare_trash", ids("1@example.com"))
+	if r := get[trashOutput](t, cs, "trash_email", map[string]any{"id": p.ID}); r.Moved != 1 {
+		t.Errorf("trash: %+v", r)
+	}
+	d := get[prepareDeleteOutput](t, cs, "prepare_delete", ids("2@example.com"))
+	if r := get[deleteOutput](t, cs, "delete_email", map[string]any{"id": d.ID}); r.Deleted != 1 {
+		t.Errorf("delete: %+v", r)
+	}
+	subjects(t, a, "two", "INBOX", "=?utf-8?Q?Ol=C3=A1_3?=")
+	subjects(t, a, "two", "Trash", "=?utf-8?Q?Ol=C3=A1_1?=")
 }
 
 func letter(id, from, subject string) string {

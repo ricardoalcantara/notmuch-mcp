@@ -197,6 +197,13 @@ func (m *Mover) run(ctx context.Context, emails []Email, p purpose) []Result {
 		}
 		byFolder[e.Folder] = append(byFolder[e.Folder], i)
 	}
+	var known []bool
+	if p.forGood {
+		if known = s.inAll(emails); s.lost {
+			set(all, p.no("the connection failed before this email was tried."))
+			return results
+		}
+	}
 	for _, folder := range order {
 		if s.moveFolder(folder, emails, byFolder[folder], set); s.lost {
 			set(all, p.no("the connection failed before this email was tried."))
@@ -204,7 +211,7 @@ func (m *Mover) run(ctx context.Context, emails []Email, p purpose) []Result {
 		}
 	}
 	if p.forGood {
-		s.confirm(ctx, emails, results, m.settle, m.every)
+		s.confirm(ctx, emails, results, known, m.settle, m.every)
 	}
 	return results
 }
@@ -431,74 +438,93 @@ func (s *session) open(name string) (uint32, error) {
 
 // locate finds the want emails of the open folder that are e, or fails.
 func (s *session) locate(e Email, want int) ([]imap.UID, error) {
-	found, sameID, err := s.search(e)
+	got, err := s.search(e)
 	switch {
 	case err != nil:
 		return nil, err
-	case len(found) == want:
-		return found, nil
-	case len(found) > 0:
-		return nil, fmt.Errorf("the folder has %d emails that look the same, and %d approved", len(found), want)
-	case sameID > 0:
+	case got.unread > 0:
+		return nil, errors.New("the server did not show the header of an email with this Message-ID")
+	case len(got.found) == want:
+		return got.found, nil
+	case len(got.found) > 0:
+		return nil, fmt.Errorf("the folder has %d emails that look the same, and %d approved", len(got.found), want)
+	case got.sameID > 0:
 		return nil, errors.New("the email with this Message-ID on the server has a different header than the approved one")
 	}
 	return nil, errors.New("it is not in the folder, or the server does not find it by its Message-ID; it may have been moved already")
 }
 
-// search finds the emails of the open folder that are e, and counts the ones
-// that have its Message-ID.
-func (s *session) search(e Email) (found []imap.UID, sameID int, err error) {
+// matches is what a search for an email gives.
+type matches struct {
+	found  []imap.UID // the ones that are the email
+	sameID int        // how many have its Message-ID, including those
+	unread int        // how many the server found without showing their header
+}
+
+// search looks for e in the open folder. The Message-ID goes with its < and >,
+// because some providers only find the whole value.
+func (s *session) search(e Email) (matches, error) {
+	var got matches
 	var candidates imap.UIDSet
-	err = s.do(func() error {
-		data, err := s.client.UIDSearch(&imap.SearchCriteria{Header: []imap.SearchCriteriaHeaderField{{Key: "Message-ID", Value: e.ID}}}, nil).Wait()
+	err := s.do(func() error {
+		data, err := s.client.UIDSearch(&imap.SearchCriteria{Header: []imap.SearchCriteriaHeaderField{{Key: "Message-ID", Value: "<" + e.ID + ">"}}}, nil).Wait()
 		if err == nil {
 			candidates, _ = data.All.(imap.UIDSet)
 		}
 		return err
 	})
 	if err != nil {
-		return nil, 0, fmt.Errorf("could not search the folder: %w", err)
+		return got, fmt.Errorf("could not search the folder: %w", err)
 	}
 	uids, ok := candidates.Nums()
 	if !ok || len(uids) > maxCandidates {
-		return nil, 0, errors.New("too many emails of the folder have this Message-ID")
+		return got, errors.New("too many emails of the folder have this Message-ID")
 	}
 	if len(uids) == 0 {
-		return nil, 0, nil
+		return got, nil
 	}
 	headers, err := s.headers(candidates)
 	if err != nil {
-		return nil, 0, err
+		return got, err
 	}
 	for _, uid := range uids {
-		h, ok := headers[uid]
-		if !ok {
+		h := headers[uid]
+		if h == (Header{}) {
+			got.unread++
 			continue
 		}
 		if strings.Contains(h.MessageID, "<"+e.ID+">") {
-			sameID++
+			got.sameID++
 		}
 		if e.is(h) {
-			found = append(found, uid)
+			got.found = append(got.found, uid)
 		}
 	}
-	return found, sameID, nil
+	return got, nil
 }
 
 // is reports whether h is the header of the email that the user approved.
 func (e *Email) is(h Header) bool { return h == e.Header && h.HasID(e.ID) }
 
 // headers reads the header of emails of the open folder. The ones that do not
-// exist are left out.
+// exist are left out, and one that the server does not show is empty.
+//
+// It asks for the whole header, because some providers rewrite the fields when
+// they are asked for one by one, and then they differ from the approved ones.
 func (s *session) headers(uids imap.UIDSet) (map[imap.UID]Header, error) {
 	// Peek: looking at an email must not mark it as read.
-	section := &imap.FetchItemBodySection{Specifier: imap.PartSpecifierHeader, HeaderFields: headerFields, Peek: true}
+	section := &imap.FetchItemBodySection{Specifier: imap.PartSpecifierHeader, Peek: true}
 	out := map[imap.UID]Header{}
 	err := s.do(func() error {
 		messages, err := s.client.Fetch(uids, &imap.FetchOptions{UID: true, BodySection: []*imap.FetchItemBodySection{section}}).Collect()
 		for _, m := range messages {
-			if m.UID != 0 && len(m.BodySection) == 1 {
+			if m.UID == 0 {
+				continue
+			}
+			if len(m.BodySection) == 1 {
 				out[m.UID] = ParseHeader(m.BodySection[0].Bytes)
+			} else if _, ok := out[m.UID]; !ok {
+				out[m.UID] = Header{}
 			}
 		}
 		return err

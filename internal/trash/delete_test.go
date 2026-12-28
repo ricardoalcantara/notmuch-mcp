@@ -246,18 +246,18 @@ func TestDeleteThatDoesNothing(t *testing.T) {
 // folder that has everything, or take a while to update that folder.
 func TestDeleteLooksInAllMail(t *testing.T) {
 	for name, tc := range map[string]struct {
-		looks   int // it disappears at this look; 0 is never
+		looks   int // it disappears at this look, and the first is before the deletion; 0 is never
 		refuse  string
 		status  Status
 		detail  string
 		subject string
 	}{
-		"gone at once": {1, "", Deleted, "nor in the folder All Mail", "one"},
-		"gone late":    {4, "", Deleted, "nor in the folder All Mail", "one"},
+		"gone at once": {2, "", Deleted, "nor in the folder All Mail", "one"},
+		"gone late":    {5, "", Deleted, "nor in the folder All Mail", "one"},
 		"never gone":   {0, "", Unknown, "All Mail", "one"},
 		"cannot look":  {0, "EXAMINE", Unknown, "All Mail", "one"},
 		// Someone else's email with the same Message-ID is not the deleted one.
-		"another email there": {0, "", Deleted, "nor in the folder All Mail", "other"},
+		"another email there": {0, "", Deleted, "did not find it there before", "other"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -296,12 +296,23 @@ func TestDeleteLooksInAllMail(t *testing.T) {
 			contents(t, s, "Trash", "")
 		})
 	}
-	t.Run("nothing deleted, no look", func(t *testing.T) {
+	t.Run("nothing deleted, no second look", func(t *testing.T) {
 		s, a := start(t, imaptest.Options{Caps: both})
 		s.Folder("All Mail", `\All`)
 		erase(t, a, email("INBOX", "3@example.com", "three"))
-		if slices.Contains(s.Commands(), "EXAMINE") {
-			t.Error("looked")
+		if n := len(slices.DeleteFunc(s.Commands(), func(c string) bool { return c != "EXAMINE" })); n != 1 {
+			t.Errorf("looked %d times", n)
+		}
+	})
+	t.Run("connection fails at the first look", func(t *testing.T) {
+		for _, command := range []string{"EXAMINE", "UID SEARCH", "UID FETCH"} {
+			s, a := start(t, imaptest.Options{Caps: both, Hook: nth(command, 1, imaptest.DropBefore)})
+			s.Folder("All Mail", `\All`)
+			s.Add("All Mail", raw("1@example.com", "one"))
+			s.Add("INBOX", raw("1@example.com", "one"))
+			expect(t, erase(t, a, email("INBOX", "1@example.com", "one"))[0], NotDeleted, "before this email was tried")
+			contents(t, s, "INBOX", "one")
+			contents(t, s, "Trash", "")
 		}
 	})
 	t.Run("connection fails later", func(t *testing.T) {

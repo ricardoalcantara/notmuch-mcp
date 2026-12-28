@@ -130,7 +130,7 @@ Takes only the `id` of a list made by `prepare_delete`. **It cannot be undone.**
 
 | Result | Meaning |
 |---|---|
-| `deleted` | The server confirmed that it is no longer in the trash, nor in the folder that has all the email. If the account shows no such folder, `detail` says that only the trash was checked. |
+| `deleted` | The server confirmed that it is no longer in the trash, nor in the folder that has all the email. If the account shows no such folder, or if the email could not be found there before the deletion either, `detail` says that only the trash was checked. |
 | `left_in_trash` | It was moved to the trash, but could not be deleted from there safely. `detail` says why. |
 | `not_deleted` | It was not deleted, and `detail` says why. With labels, it can also mean that deleting another copy already removed this one. |
 | `unknown_result` | The connection failed midway, or the provider still shows the email in the folder that has all the email. `detail` says where to look. |

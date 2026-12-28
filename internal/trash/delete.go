@@ -74,14 +74,41 @@ func (s *session) erase(e Email, at place) Result {
 	return Result{Deleted, "Deleted from the trash."} // confirm says how much was checked
 }
 
+// inAll tells which emails the folder that has everything shows before they are
+// deleted. For the others, not finding them there later proves nothing: that
+// server may not find them by their Message-ID.
+func (s *session) inAll(emails []Email) []bool {
+	known := make([]bool, len(emails))
+	if s.all == "" || s.openAll() != nil {
+		return known
+	}
+	for i, e := range emails {
+		got, err := s.search(e)
+		if s.lost {
+			break
+		}
+		known[i] = err == nil && len(got.found) > 0
+	}
+	return known
+}
+
+// openAll opens the folder that has everything, only to look.
+func (s *session) openAll() error {
+	return s.do(func() error {
+		_, err := s.client.Select(s.all, &imap.SelectOptions{ReadOnly: true}).Wait()
+		return err
+	})
+}
+
 // confirm looks for the deleted emails in the folder that has everything, if
 // the server marks one. A provider with labels can take an email out of the
 // trash, answer that all went well, and still keep it there. Such a folder can
 // also take a while to be updated, so it is looked at until it settles.
 //
 // Without such a folder nothing more can be known, and the answer says so. It
-// may not exist, or be hidden, which is a setting of Proton Mail Bridge.
-func (s *session) confirm(ctx context.Context, emails []Email, results []Result, settle, every time.Duration) {
+// may not exist, or be hidden, which is a setting of Proton Mail Bridge. The
+// same goes for an email that the folder did not show before, as told by known.
+func (s *session) confirm(ctx context.Context, emails []Email, results []Result, known []bool, settle, every time.Duration) {
 	var pending []int
 	for i, r := range results {
 		if r.Status == Deleted {
@@ -99,7 +126,11 @@ func (s *session) confirm(ctx context.Context, emails []Email, results []Result,
 	}
 	where := "the folder " + describe(errors.New(s.all))
 	for _, i := range pending {
-		results[i].Detail = "Deleted for good: it is no longer in the trash, nor in " + where + "."
+		if known[i] {
+			results[i].Detail = "Deleted for good: it is no longer in the trash, nor in " + where + "."
+		} else {
+			results[i].Detail = "Deleted: the server confirmed that it is no longer in the trash. Only the trash was checked, because a search in " + where + " did not find it there before the deletion either. A provider with labels may still keep it there."
+		}
 	}
 	give := func(why string) {
 		for _, i := range pending {
@@ -107,17 +138,14 @@ func (s *session) confirm(ctx context.Context, emails []Email, results []Result,
 		}
 	}
 	for deadline := time.Now().Add(settle); ; {
-		err := s.do(func() error {
-			_, err := s.client.Select(s.all, &imap.SelectOptions{ReadOnly: true}).Wait()
-			return err
-		})
+		err := s.openAll()
 		var left []int
 		for _, i := range pending {
 			if err != nil {
 				break
 			}
-			var found []imap.UID
-			if found, _, err = s.search(emails[i]); len(found) > 0 {
+			var got matches
+			if got, err = s.search(emails[i]); len(got.found)+got.unread > 0 {
 				left = append(left, i)
 			}
 		}

@@ -9,13 +9,16 @@ import (
 	"crypto/tls"
 	"fmt"
 	"io"
+	"mime"
 	"net"
+	"net/mail"
 	"regexp"
 	"slices"
 	"strconv"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/ricardoalcantara/notmuch-mcp/internal/smtptest"
 )
@@ -64,6 +67,15 @@ type Options struct {
 	// TaggedCopyUID sends the COPYUID of a MOVE with its final answer, instead
 	// of before it.
 	TaggedCopyUID bool
+	// Strict imitates a provider that finds an email only by the whole value of
+	// a header, with its < and >, and that rewrites the fields that it sends
+	// for HEADER.FIELDS. The whole header is sent as it was received.
+	Strict bool
+	// Blind is a folder whose searches find nothing, whatever it has.
+	Blind string
+	// Bare makes the server leave the header out of the answer to a FETCH in
+	// this folder.
+	Bare func(folder string) bool
 }
 
 // The user name and the password that the server accepts. The password needs
@@ -225,6 +237,46 @@ func (s *Server) find(name string) *Folder {
 		}
 	}
 	return nil
+}
+
+// field is a header field. Its raw form has every line that it is folded in.
+type field struct{ name, value, raw string }
+
+func fields(message string) []field {
+	var out []field
+	head, _, _ := strings.Cut(message, "\r\n\r\n")
+	for l := range strings.SplitSeq(strings.TrimSuffix(head, "\r\n"), "\r\n") {
+		if last := len(out) - 1; last >= 0 && (strings.HasPrefix(l, " ") || strings.HasPrefix(l, "\t")) {
+			out[last].value += l
+			out[last].raw += l + "\r\n"
+			continue
+		}
+		name, value, _ := strings.Cut(l, ":")
+		out = append(out, field{name, value, l + "\r\n"})
+	}
+	for i := range out {
+		out[i].value = strings.TrimSpace(out[i].value)
+	}
+	return out
+}
+
+// rewritten is the field with the same meaning and other bytes: a name without
+// quotes, a date in UTC and a subject encoded in another way.
+func (f field) rewritten() string {
+	value := f.value
+	switch strings.ToLower(f.name) {
+	case "from":
+		value = strings.ReplaceAll(value, `"`, "")
+	case "date":
+		if t, err := mail.ParseDate(value); err == nil {
+			value = t.UTC().Format(time.RFC1123Z)
+		}
+	case "subject":
+		if text, err := new(mime.WordDecoder).DecodeHeader(value); err == nil {
+			value = mime.BEncoding.Encode("UTF-8", text)
+		}
+	}
+	return f.name + ": " + value + "\r\n"
 }
 
 func quote(s string) string { return `"` + strings.NewReplacer(`\`, `\\`, `"`, `\"`).Replace(s) + `"` }
@@ -414,13 +466,11 @@ func (s *Server) obey(out *strings.Builder, name string, args []string, line str
 		}
 		out.WriteString("* SEARCH")
 		for _, m := range f.Messages {
-			head, _, _ := strings.Cut(m.Raw, "\r\n\r\n")
-			for h := range strings.SplitSeq(head, "\r\n") {
-				key, value, _ := strings.Cut(h, ":")
-				if strings.EqualFold(key, args[1]) && strings.Contains(strings.ToLower(value), strings.ToLower(args[2])) {
-					fmt.Fprintf(out, " %d", m.UID)
-					break
-				}
+			if f.Name != s.opts.Blind && slices.ContainsFunc(fields(m.Raw), func(h field) bool {
+				return strings.EqualFold(h.name, args[1]) && (strings.EqualFold(h.value, args[2]) ||
+					!s.opts.Strict && strings.Contains(strings.ToLower(h.value), strings.ToLower(args[2])))
+			}) {
+				fmt.Fprintf(out, " %d", m.UID)
 			}
 		}
 		out.WriteString("\r\n")
@@ -447,30 +497,35 @@ func (s *Server) obey(out *strings.Builder, name string, args []string, line str
 	}
 	switch {
 	case name == "UID FETCH":
-		m := regexp.MustCompile(`(?i)BODY(\.PEEK)?\[HEADER\.FIELDS \(([^)]*)\)\]`).FindStringSubmatch(line)
+		m := regexp.MustCompile(`(?i)BODY(\.PEEK)?\[(HEADER(?:\.FIELDS \(([^)]*)\))?)\]`).FindStringSubmatch(line)
 		if m == nil {
-			return "BAD only header fields can be fetched"
+			return "BAD only the header can be fetched"
 		}
-		fields := words(m[2])
+		only := words(m[3])
+		bare := s.opts.Bare != nil && s.opts.Bare(f.Name)
 		for i, msg := range f.Messages {
 			if !in(msg) {
 				continue
 			}
+			if bare {
+				fmt.Fprintf(out, "* %d FETCH (UID %d)\r\n", i+1, msg.UID)
+				continue
+			}
 			msg.Seen = msg.Seen || m[1] == ""
 			var head strings.Builder
-			keep := false
-			block, _, _ := strings.Cut(msg.Raw, "\r\n\r\n")
-			for h := range strings.SplitSeq(block, "\r\n") {
-				if !strings.HasPrefix(h, " ") && !strings.HasPrefix(h, "\t") {
-					key, _, _ := strings.Cut(h, ":")
-					keep = slices.ContainsFunc(fields, func(f string) bool { return strings.EqualFold(f, key) })
-				}
-				if keep {
-					head.WriteString(h + "\r\n")
+			for _, h := range fields(msg.Raw) {
+				switch {
+				case len(only) == 0:
+					head.WriteString(h.raw)
+				case !slices.ContainsFunc(only, func(name string) bool { return strings.EqualFold(name, h.name) }):
+				case s.opts.Strict:
+					head.WriteString(h.rewritten())
+				default:
+					head.WriteString(h.raw)
 				}
 			}
 			head.WriteString("\r\n")
-			fmt.Fprintf(out, "* %d FETCH (UID %d BODY[HEADER.FIELDS (%s)] {%d}\r\n%s)\r\n", i+1, msg.UID, m[2], head.Len(), head.String())
+			fmt.Fprintf(out, "* %d FETCH (UID %d BODY[%s] {%d}\r\n%s)\r\n", i+1, msg.UID, m[2], head.Len(), head.String())
 		}
 		return "OK done"
 	case f.ReadOnly:
