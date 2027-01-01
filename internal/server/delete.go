@@ -47,22 +47,13 @@ type deleteInput struct {
 	ID string `json:"id" jsonschema:"The id returned by prepare_delete for the list that the user approved."`
 }
 
-type deleteResult struct {
-	MessageID string `json:"message_id"`
-	Account   string `json:"account"`
-	Folder    string `json:"folder"`
-	Subject   string `json:"subject,omitempty"`
-	Status    string `json:"status" jsonschema:"deleted, left_in_trash, not_deleted or unknown_result"`
-	Detail    string `json:"detail"`
-}
-
 type deleteOutput struct {
-	Deleted     int            `json:"deleted"`
-	LeftInTrash int            `json:"left_in_trash"`
-	NotDeleted  int            `json:"not_deleted"`
-	Unknown     int            `json:"unknown_result"`
-	Results     []deleteResult `json:"results"`
-	Note        string         `json:"note"`
+	Deleted     int       `json:"deleted"`
+	LeftInTrash int       `json:"left_in_trash"`
+	NotDeleted  int       `json:"not_deleted"`
+	Unknown     int       `json:"unknown_result"`
+	Results     []removal `json:"results"`
+	Note        string    `json:"note"`
 }
 
 func (s *Server) addDeleteTools(ms *mcp.Server) {
@@ -82,7 +73,10 @@ func (s *Server) addDeleteTools(ms *mcp.Server) {
 }
 
 func (s *Server) prepareDelete(ctx context.Context, in prepareDeleteInput) (prepareDeleteOutput, int, error) {
-	l, err := s.list(ctx, in.MessageIDs, in.Account, "", s.cfg.MaxDeletePerRequest, true)
+	if len(in.MessageIDs) == 0 {
+		return prepareDeleteOutput{}, 0, inputError("message_ids is required")
+	}
+	l, err := s.list(ctx, selection{ids: in.MessageIDs, account: in.Account, limit: s.cfg.MaxDeletePerRequest, together: true})
 	if err != nil {
 		return prepareDeleteOutput{}, 0, err
 	}
@@ -108,8 +102,8 @@ func (s *Server) deleteEmail(ctx context.Context, _ *mcp.CallToolRequest, in del
 	start := time.Now()
 	s.log.Info("delete started", "id", shortID(in.ID), "emails", len(list.items))
 	out := deleteOutput{Note: "Deleted emails can still appear in searches and be read until the next synchronization updates the local copy."}
-	for _, r := range s.remove(ctx, list, (*trash.Mover).Delete) {
-		out.Results = append(out.Results, deleteResult(r))
+	for _, r := range s.remove(ctx, list, (*trash.Mover).Delete, maxDeleteTime) {
+		out.Results = append(out.Results, r)
 		switch trash.Status(r.Status) {
 		case trash.Deleted:
 			out.Deleted++
@@ -121,7 +115,7 @@ func (s *Server) deleteEmail(ctx context.Context, _ *mcp.CallToolRequest, in del
 			out.Unknown++
 		}
 	}
-	s.erasing.Finish(in.ID, fmt.Sprintf("%d deleted, %d left in the trash, %d not deleted, %d with an unknown result", out.Deleted, out.LeftInTrash, out.NotDeleted, out.Unknown))
+	s.erasing.Finish(in.ID, fmt.Sprintf("%d deleted, %d left in the trash, %d not deleted, %d with an unknown result", out.Deleted, out.LeftInTrash, out.NotDeleted, out.Unknown), nil)
 	s.log.Info("delete finished", "id", shortID(in.ID), "deleted", out.Deleted, "left_in_trash", out.LeftInTrash, "not_deleted", out.NotDeleted, "unknown", out.Unknown, "ms", time.Since(start).Milliseconds())
 	return nil, out, nil
 }

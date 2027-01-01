@@ -9,8 +9,11 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/ricardoalcantara/notmuch-mcp/internal/config"
 	"github.com/ricardoalcantara/notmuch-mcp/internal/imaptest"
@@ -141,10 +144,10 @@ func TestTrashShowsAndMovesEveryCopy(t *testing.T) {
 	cs := a.connect(t)
 
 	p := get[prepareTrashOutput](t, cs, "prepare_trash", ids("same@example.com"))
-	want := `[{"message_id":"same@example.com","account":"one","folder":"INBOX","from":"Ana <ana@example.com>","date":"2026-03-02T13:00:00Z","subject":"Reunião"},` +
-		`{"message_id":"same@example.com","account":"two","folder":"Bills/2026","from":"eve@example.com","date":"2026-03-02T14:00:00Z","subject":"invoice"}]`
+	want := `[{"date":"2026-03-02T13:00:00Z","from":"Ana <ana@example.com>","subject":"Reunião","account":"one","folder":"INBOX"},` +
+		`{"date":"2026-03-02T14:00:00Z","from":"eve@example.com","subject":"invoice","account":"two","folder":"Bills/2026"}]`
 	want = strings.NewReplacer("<", `\u003c`, ">", `\u003e`).Replace(want)
-	if got := asJSON(p.Emails); got != want || p.ToMove != 2 || p.ID == "" || p.ExpiresAt == nil {
+	if got := asJSON(p.Emails); got != want || asJSON(p.Places) != `[{"account":"one","folder":"INBOX","emails":1},{"account":"two","folder":"Bills/2026","emails":1}]` || p.ToMove != 2 || p.ID == "" || p.ExpiresAt == nil {
 		t.Fatalf("got  %s\nwant %s", got, want)
 	}
 	for _, s := range a.imap {
@@ -154,7 +157,7 @@ func TestTrashShowsAndMovesEveryCopy(t *testing.T) {
 	}
 
 	r := get[trashOutput](t, cs, "trash_email", map[string]any{"id": p.ID})
-	if r.Moved != 2 || r.NotMoved != 0 || r.Unknown != 0 || len(r.Results) != 2 || r.Results[1].Folder != "Bills/2026" || !strings.Contains(r.Note, "synchronization") {
+	if r.Moved != 2 || r.NotMoved != 0 || r.Unknown != 0 || len(r.Problems) != 0 || !strings.Contains(r.Note, "synchronization") {
 		t.Errorf("%+v", r)
 	}
 	subjects(t, a, "one", "INBOX", "keep")
@@ -165,8 +168,12 @@ func TestTrashShowsAndMovesEveryCopy(t *testing.T) {
 		t.Error("the local mail changed")
 	}
 
-	if text, isErr := call(t, cs, "trash_email", map[string]any{"id": p.ID}); !isErr || !strings.Contains(text, "already used") || !strings.Contains(text, "2 moved") {
-		t.Errorf("second use: %s", text)
+	used := len(a.imap["one"].Commands())
+	if r := get[trashOutput](t, cs, "trash_email", map[string]any{"id": p.ID}); r.Moved != 2 || !strings.Contains(r.Note, "already used") || len(a.imap["one"].Commands()) != used {
+		t.Errorf("second use: %+v", r)
+	}
+	if text, isErr := call(t, cs, "prepare_trash", map[string]any{"id": p.ID}); !isErr || !strings.Contains(text, "already used") {
+		t.Errorf("list of a used id: %s", text)
 	}
 	// The local copy is still there, and says nothing about the server.
 	p = get[prepareTrashOutput](t, cs, "prepare_trash", ids("same@example.com"))
@@ -193,7 +200,7 @@ func TestTrashOnlySomeCopies(t *testing.T) {
 	subjects(t, a, "two", "INBOX", "a")
 
 	p = get[prepareTrashOutput](t, cs, "prepare_trash", map[string]any{"message_ids": []string{"a@example.com"}, "folder": "Nope"})
-	if p.ID != "" || p.ToMove != 0 || len(p.Emails) != 1 || !strings.Contains(p.Emails[0].Problem, "no copy") {
+	if p.ID != "" || p.ToMove != 0 || len(p.LeftOut) != 1 || !strings.Contains(p.LeftOut[0].Reason, "no copy") {
 		t.Errorf("%+v", p)
 	}
 }
@@ -211,20 +218,22 @@ func TestTrashProblems(t *testing.T) {
 	th := get[threadOutput](t, cs, "read_thread", map[string]any{"thread_id": searchFor(t, cs, "subject:anonymous").Threads[0].ThreadID})
 
 	p := get[prepareTrashOutput](t, cs, "prepare_trash", ids("good@example.com", "elsewhere@example.com", th.Messages[0].MessageID, "gone@example.com", "never@example.com"))
-	if p.ToMove != 1 || len(p.Emails) != 5 {
+	if p.ToMove != 1 || len(p.Emails) != 1 || len(p.LeftOut) != 4 {
 		t.Fatalf("%+v", p)
 	}
-	for i, want := range []string{"", "configured account", "no usable Message-ID", "could not be read", "no message with this id"} {
-		if got := p.Emails[i].Problem; (got == "") != (want == "") || !strings.Contains(got, want) {
-			t.Errorf("%d: %q", i, got)
+	for i, want := range []string{"configured account", "no usable Message-ID", "could not be read", "no message with this id"} {
+		if got := p.LeftOut[i]; !strings.Contains(got.Reason, want) || got.Count != 1 || len(got.Examples) != 1 || got.Examples[0].MessageID == "" {
+			t.Errorf("%d: %+v", i, got)
 		}
 	}
-	if r := get[trashOutput](t, cs, "trash_email", map[string]any{"id": p.ID}); r.Moved != 1 || len(r.Results) != 1 {
+	if r := get[trashOutput](t, cs, "trash_email", map[string]any{"id": p.ID}); r.Moved != 1 || len(r.Problems) != 0 {
 		t.Errorf("%+v", r)
 	}
 	subjects(t, a, "one", "INBOX", "anonymous, gone")
 
-	for _, args := range []map[string]any{ids(), ids("a\nb"), {"message_ids": []string{"good@example.com"}, "account": "nope"}} {
+	for _, args := range []map[string]any{ids(), ids("a\nb"), {"message_ids": []string{"good@example.com"}, "account": "nope"},
+		{"query": ""}, {"query": "  "}, {"query": `subject:"/[/"`}, {"query": "a", "message_ids": []string{"good@example.com"}}, {"query": "a", "id": p.ID},
+		{"query": "a", "cursor": "100"}, {"id": "nope"}} {
 		if text, isErr := call(t, cs, "prepare_trash", args); !isErr {
 			t.Errorf("%v: %s", args, text)
 		}
@@ -289,7 +298,8 @@ func TestTrashPartialResult(t *testing.T) {
 	cs := a.connect(t)
 	p := get[prepareTrashOutput](t, cs, "prepare_trash", ids("a@example.com", "b@example.com", "c@example.com"))
 	r := get[trashOutput](t, cs, "trash_email", map[string]any{"id": p.ID})
-	if r.Moved != 1 || r.NotMoved != 1 || r.Unknown != 1 || r.Results[0].Status != "unknown_result" || r.Results[1].Status != "not_moved" || r.Results[2].Status != "moved" {
+	if r.Moved != 1 || r.NotMoved != 1 || r.Unknown != 1 || len(r.Problems) != 2 || r.Problems[0].Status != "unknown_result" || r.Problems[0].Emails[0].Subject != "a" ||
+		r.Problems[1].Status != "not_moved" || r.Problems[1].Emails[0].Subject != "b" {
 		t.Errorf("%+v", r)
 	}
 }
@@ -311,6 +321,8 @@ func TestTrashIsNotLogged(t *testing.T) {
 	}
 	call(t, cs, "trash_email", map[string]any{"id": p.ID})
 	call(t, cs, "prepare_trash", ids("sentinel\nx"))
+	call(t, cs, "prepare_trash", map[string]any{"query": "from:sentinel@example.com", "folder": "Sentinel"})
+	call(t, cs, "prepare_trash", map[string]any{"query": `subject:"/sentinel[/"`})
 	logs := a.logs.String()
 	if !strings.Contains(logs, `"trash finished"`) || !strings.Contains(logs, "used id") || strings.Contains(strings.ToLower(logs), "sentinel") || strings.Contains(logs, p.ID) {
 		t.Errorf("log:\n%s", logs)
@@ -321,13 +333,11 @@ func TestTrashIsNotLogged(t *testing.T) {
 // can change while the list is made.
 func TestTrashCopiesChangeMeanwhile(t *testing.T) {
 	t.Parallel()
-	s := script(t, `if [ $1 = search ]; then
-  n=$(cat "$0.n" 2>/dev/null || echo 0); echo $((n+1)) > "$0.n"
-  echo "[\"/mail/one/INBOX/cur/$n\"]"
-else case "$*" in
+	s := script(t, `case "$*" in
   *format=raw*) printf 'Message-ID: <a@example.com>\n\n' ;;
-  *) echo '{"id":"a@example.com","headers":{}}' ;;
-esac; fi`)
+  *) n=$(cat "$0.n" 2>/dev/null || echo 0); echo $((n+1)) > "$0.n"
+     echo "[[[{\"id\":\"a@example.com\",\"filename\":[\"/mail/one/INBOX/cur/$n\"],\"headers\":{}},[]]]]" ;;
+esac`)
 	a := startTrash(t, s, nil, func(c *config.Config) { c.Accounts[0].Dir = "/mail/one" })
 	if text, isErr := call(t, a.connect(t), "prepare_trash", ids("a@example.com")); !isErr || !strings.Contains(text, "being updated") {
 		t.Error(text)
@@ -350,4 +360,249 @@ func TestTrashSurvivesTheClient(t *testing.T) {
 		t.Errorf("%+v, %v", r, err)
 	}
 	subjects(t, a, "two", "Trash", "a")
+}
+
+// bulk allows long lists.
+func bulk(c *config.Config) { c.MaxTrashPerRequest, c.MaxTrashPerHour = 1000, 5000 }
+
+func numbered(id, subject string, minute int) string {
+	return fmt.Sprintf("From: bot@example.com\nSubject: %s\nMessage-ID: <%s>\nDate: %s\n\nbody\n", subject, id, nmtest.Epoch.Add(time.Duration(minute)*time.Minute).Format(time.RFC1123Z))
+}
+
+// The search chooses emails, and not the rest of their conversations.
+func TestTrashBySearch(t *testing.T) {
+	t.Parallel()
+	a := startTrash(t, nmtest.New(t), nil, bulk)
+	reply := func(raw string) string { return "In-Reply-To: <pr@example.com>\nReferences: <pr@example.com>\n" + raw }
+	a.put("one", "INBOX", numbered("pr@example.com", "Fix login (PR #123)", 1))
+	a.put("one", "INBOX", reply(numbered("re@example.com", "Re: Fix login (PR #123)", 2)))
+	a.put("one", "INBOX", reply(numbered("failed@example.com", "PR run failed: CI", 3)))
+	a.put("one", "INBOX", numbered("alert@example.com", "Security alert", 4))
+	a.put("one", "INBOX", numbered("issue@example.com", "Crash (Issue #7)", 5))
+	a.put("one", "Archive", numbered("old@example.com", "Old (PR #1)", 0))
+	a.put("two", "INBOX", numbered("other@example.com", "Other account (PR #2)", 6))
+	a.store.Index()
+	cs := a.connect(t)
+	const query = `from:bot@example.com and subject:"/[(]PR #[0-9]+[)]/"`
+
+	all := get[prepareTrashOutput](t, cs, "prepare_trash", map[string]any{"query": query})
+	if all.ToMove != 4 || len(all.Places) != 3 || all.Elsewhere != 0 {
+		t.Errorf("everywhere: %+v", all)
+	}
+	p := get[prepareTrashOutput](t, cs, "prepare_trash", map[string]any{"query": query, "account": "one", "folder": "INBOX"})
+	want := `[{"date":"2026-03-01T12:02:00Z","from":"bot@example.com","subject":"Re: Fix login (PR #123)"},{"date":"2026-03-01T12:01:00Z","from":"bot@example.com","subject":"Fix login (PR #123)"}]`
+	if p.ToMove != 2 || asJSON(p.Emails) != want || p.Elsewhere != 2 || p.NotExamined != 0 || p.NextCursor != "" || len(p.LeftOut) != 0 {
+		t.Errorf("%s", asJSON(p))
+	}
+	if len(a.imap["one"].Commands()) != 0 {
+		t.Error("prepare_trash used the server")
+	}
+	// What arrives later matches the search, but nobody approved it.
+	a.put("one", "INBOX", numbered("late@example.com", "Late (PR #124)", 7))
+	a.store.Index()
+	if r := get[trashOutput](t, cs, "trash_email", map[string]any{"id": p.ID}); r.Moved != 2 || len(r.Problems) != 0 {
+		t.Errorf("%+v", r)
+	}
+	subjects(t, a, "one", "INBOX", "PR run failed: CI, Security alert, Crash (Issue #7), Late (PR #124)")
+	subjects(t, a, "one", "Archive", "Old (PR #1)")
+	subjects(t, a, "two", "INBOX", "Other account (PR #2)")
+
+	none := get[prepareTrashOutput](t, cs, "prepare_trash", map[string]any{"query": "from:nobody@example.com"})
+	if none.ID != "" || none.ToMove != 0 {
+		t.Errorf("nothing found: %+v", none)
+	}
+}
+
+// notmuch searches a message, and its copies can be different emails. The
+// search may have found only one of them.
+func TestTrashBySearchWithDifferentCopies(t *testing.T) {
+	t.Parallel()
+	a := startTrash(t, nmtest.New(t), nil, bulk)
+	a.put("one", "INBOX", numbered("same@example.com", "wanted", 1))
+	a.put("one", "Archive", numbered("same@example.com", "precious", 1))
+	a.put("one", "INBOX", numbered("twin@example.com", "wanted", 2))
+	a.put("one", "Archive", numbered("twin@example.com", "wanted", 2))
+	a.store.Index()
+	cs := a.connect(t)
+	for _, args := range []map[string]any{{"query": "from:bot@example.com"}, {"query": "from:bot@example.com", "folder": "INBOX"}} {
+		p := get[prepareTrashOutput](t, cs, "prepare_trash", args)
+		copies := 2
+		if args["folder"] != nil {
+			copies = 1
+		}
+		if p.ToMove != copies || len(p.LeftOut) != 1 || p.LeftOut[0].Count != copies || !strings.Contains(p.LeftOut[0].Reason, "same Message-ID") {
+			t.Errorf("%v: %s", args, asJSON(p))
+		}
+	}
+	// By their id, the user sees each one.
+	if p := get[prepareTrashOutput](t, cs, "prepare_trash", ids("same@example.com")); p.ToMove != 2 {
+		t.Errorf("by id: %+v", p)
+	}
+}
+
+func TestTrashHundreds(t *testing.T) {
+	t.Parallel()
+	// The server refuses every other move.
+	var moves atomic.Int32
+	a := startTrash(t, nmtest.New(t), func(c string) imaptest.Action {
+		if c == "UID MOVE" && moves.Add(1)%2 == 0 {
+			return imaptest.Refuse
+		}
+		return imaptest.Obey
+	}, func(c *config.Config) { c.MaxTrashPerRequest, c.MaxTrashPerHour = 500, 5000 })
+	for i := range 520 {
+		a.put("two", "INBOX", numbered(fmt.Sprintf("%d@example.com", i), fmt.Sprintf("n %d", i), i))
+	}
+	a.store.Index()
+	cs := a.connect(t)
+	p := get[prepareTrashOutput](t, cs, "prepare_trash", map[string]any{"query": "from:bot@example.com"})
+	if p.ToMove != 500 || p.NotExamined != 20 || len(p.Emails) != 100 || p.NextCursor == "" || !strings.Contains(p.NextStep, "20") {
+		t.Fatalf("%d to move, %d not examined, %d shown, next %q: %s", p.ToMove, p.NotExamined, len(p.Emails), p.NextCursor, p.NextStep)
+	}
+	// The pages come from the list, whatever happens to the index.
+	a.put("two", "INBOX", numbered("late@example.com", "late", 1000))
+	a.store.Index()
+	var seen []string
+	for page := p; ; {
+		for _, e := range page.Emails {
+			seen = append(seen, e.Subject)
+		}
+		if page.NextCursor == "" {
+			break
+		}
+		next := get[prepareTrashOutput](t, cs, "prepare_trash", map[string]any{"id": p.ID, "cursor": page.NextCursor})
+		if next.ID != p.ID || next.ToMove != 500 || !next.ExpiresAt.Equal(*p.ExpiresAt) || next.NotExamined != 20 {
+			t.Fatalf("%+v", next)
+		}
+		page = next
+	}
+	for i, subject := range seen {
+		if subject != fmt.Sprintf("n %d", 519-i) {
+			t.Fatalf("%d is %q", i, subject)
+		}
+	}
+	if len(seen) != 500 {
+		t.Errorf("%d seen", len(seen))
+	}
+	for _, cursor := range []string{"-1", "0", "500", "x", "+100"} {
+		if text, isErr := call(t, cs, "prepare_trash", map[string]any{"id": p.ID, "cursor": cursor}); !isErr {
+			t.Errorf("cursor %q: %s", cursor, text)
+		}
+	}
+
+	for _, filter := range []string{"account", "folder"} {
+		if text, isErr := call(t, cs, "prepare_trash", map[string]any{"id": p.ID, filter: "two"}); !isErr {
+			t.Errorf("a prepared list with %s: %s", filter, text)
+		}
+	}
+
+	// Asking for a page of a result must never start a move.
+	if text, isErr := call(t, cs, "trash_email", map[string]any{"id": p.ID, "cursor": "100"}); !isErr || moves.Load() != 0 {
+		t.Errorf("a page before the move: %s", text)
+	}
+	r := get[trashOutput](t, cs, "trash_email", map[string]any{"id": p.ID})
+	if r.Moved != 250 || r.NotMoved != 250 || len(r.Problems) != 1 || r.Problems[0].Count != 250 || len(r.Problems[0].Emails) != 100 || r.NextCursor == "" {
+		t.Fatalf("%s", asJSON(r))
+	}
+	failed := map[string]bool{}
+	for page := r; ; page = get[trashOutput](t, cs, "trash_email", map[string]any{"id": p.ID, "cursor": page.NextCursor}) {
+		for _, e := range page.Problems[0].Emails {
+			failed[e.Subject] = true
+		}
+		if page.NextCursor == "" {
+			break
+		}
+	}
+	if len(failed) != 250 || !failed["n 518"] || failed["n 519"] || moves.Load() != 500 {
+		t.Errorf("%d failed, %d moves", len(failed), moves.Load())
+	}
+}
+
+// A move can take longer than an agent waits. Its result is not lost.
+func TestTrashResultAfterTheClientLeft(t *testing.T) {
+	t.Parallel()
+	moving, finish := make(chan bool), make(chan bool)
+	a := startTrash(t, nmtest.New(t), func(c string) imaptest.Action {
+		if c == "UID MOVE" {
+			moving <- true
+			<-finish
+		}
+		return imaptest.Obey
+	}, nil)
+	a.put("two", "INBOX", letter("a@example.com", "ana@example.com", "a"))
+	a.store.Index()
+	cs := a.connect(t)
+	args := map[string]any{"id": get[prepareTrashOutput](t, cs, "prepare_trash", ids("a@example.com")).ID}
+	ctx, leave := context.WithCancel(context.Background())
+	left := make(chan bool)
+	go func() {
+		defer close(left)
+		cs.CallTool(ctx, &mcp.CallToolParams{Name: "trash_email", Arguments: args})
+	}()
+	<-moving
+	leave()
+	<-left
+	if text, isErr := call(t, cs, "trash_email", args); !isErr || !strings.Contains(text, "not finished") || !strings.Contains(text, "same id") {
+		t.Errorf("meanwhile: %s", text)
+	}
+	finish <- true
+	waitFor(t, func() bool { return strings.Contains(a.logs.String(), `"trash finished"`) })
+	if r := get[trashOutput](t, cs, "trash_email", args); r.Moved != 1 || !strings.Contains(r.Note, "already used") {
+		t.Errorf("%+v", r)
+	}
+}
+
+// Pages go across the reasons, and what may have been moved comes first.
+func TestTrashReportPages(t *testing.T) {
+	t.Parallel()
+	list := &trashList{items: make([]trashItem, 260)}
+	results := make([]removal, len(list.items))
+	for i := range results {
+		list.items[i].shown.Subject = fmt.Sprint(i)
+		switch {
+		case i < 130:
+			results[i] = removal{Status: "not_moved", Detail: "refused"}
+		case i < 250:
+			results[i] = removal{Status: "unknown_result", Detail: "lost"}
+		default:
+			results[i] = removal{Status: "moved"}
+		}
+	}
+	r := newTrashReport(list, results)
+	var got []string
+	for cursor, more := "", true; more; {
+		out, err := r.page(cursor)
+		if err != nil || out.Moved != 10 || out.NotMoved != 130 || out.Unknown != 120 {
+			t.Fatalf("%+v, %v", out, err)
+		}
+		var page []string
+		for _, p := range out.Problems {
+			page = append(page, fmt.Sprintf("%s %d: %s-%s", p.Status, p.Count, p.Emails[0].Subject, p.Emails[len(p.Emails)-1].Subject))
+		}
+		got = append(got, strings.Join(page, ", "))
+		cursor, more = out.NextCursor, out.NextCursor != ""
+	}
+	want := "unknown_result 120: 130-229; unknown_result 120: 230-249, not_moved 130: 0-79; not_moved 130: 80-129"
+	if strings.Join(got, "; ") != want {
+		t.Errorf("got  %s\nwant %s", strings.Join(got, "; "), want)
+	}
+}
+
+// Some old programs write Message-IDs that are not UTF-8. One of them must not
+// spoil a whole search.
+func TestTrashBySearchWithAStrangeID(t *testing.T) {
+	t.Parallel()
+	a := startTrash(t, nmtest.New(t), nil, bulk)
+	a.put("one", "INBOX", numbered("good@example.com", "good", 1))
+	a.put("one", "INBOX", numbered("caf\xe9@example.com", "strange", 2))
+	a.put("one", "INBOX", numbered("a\x01b@example.com", "stranger", 3))
+	a.store.Index()
+	p := get[prepareTrashOutput](t, a.connect(t), "prepare_trash", map[string]any{"query": "from:bot@example.com", "folder": "INBOX"})
+	left := 0
+	for _, l := range p.LeftOut {
+		left += l.Count
+	}
+	if p.ToMove != 1 || p.Emails[0].Subject != "good" || left != 2 {
+		t.Errorf("%s", asJSON(p))
+	}
 }

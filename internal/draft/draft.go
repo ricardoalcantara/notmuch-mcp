@@ -20,6 +20,7 @@ var (
 // UsedError reports an id that was already taken.
 type UsedError struct {
 	Outcome string // empty while the email is still being sent
+	Report  any    // as given to Finish
 }
 
 func (e *UsedError) Error() string {
@@ -52,6 +53,7 @@ type entry[T any] struct {
 	expires time.Time
 	used    bool
 	outcome string
+	report  any
 }
 
 // Store is safe for concurrent use.
@@ -91,6 +93,33 @@ func (s *Store[T]) Add(v *T, bytes, units int) (id string, expires time.Time, er
 	return id, expires, nil
 }
 
+// waiting returns the entry of an id that can still be used.
+func (s *Store[T]) waiting(id string, now time.Time) (*entry[T], error) {
+	s.sweep(now)
+	e, ok := s.entries[id]
+	switch {
+	case !ok:
+		return nil, ErrNotFound
+	case e.used:
+		return nil, &UsedError{e.outcome, e.report}
+	case e.value == nil:
+		return nil, ErrExpired
+	}
+	return e, nil
+}
+
+// Peek returns what is stored under id, without using the id. The caller must
+// not change it.
+func (s *Store[T]) Peek(id string) (*T, time.Time, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	e, err := s.waiting(id, s.now())
+	if err != nil {
+		return nil, time.Time{}, err
+	}
+	return e.value, e.expires, nil
+}
+
 // Take returns what was stored under id and invalidates the id, so that only
 // one caller can ever use it. Every take counts towards the hourly limit,
 // whatever the attempt leads to.
@@ -98,16 +127,11 @@ func (s *Store[T]) Take(id string) (*T, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	now := s.now()
-	s.sweep(now)
-	e, ok := s.entries[id]
-	switch {
-	case !ok:
-		return nil, ErrNotFound
-	case e.used:
-		return nil, &UsedError{e.outcome}
-	case e.value == nil:
-		return nil, ErrExpired
-	case len(s.taken)+e.units > s.opts.MaxPerHour:
+	e, err := s.waiting(id, now)
+	if err != nil {
+		return nil, err
+	}
+	if len(s.taken)+e.units > s.opts.MaxPerHour {
 		return nil, ErrRateLimited
 	}
 	v := e.value
@@ -119,12 +143,13 @@ func (s *Store[T]) Take(id string) (*T, error) {
 	return v, nil
 }
 
-// Finish records how the attempt for a taken id ended.
-func (s *Store[T]) Finish(id, outcome string) {
+// Finish records how the attempt for a taken id ended. The report, if any, is
+// for whoever tries to use the id again.
+func (s *Store[T]) Finish(id, outcome string, report any) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if e, ok := s.entries[id]; ok {
-		e.outcome = outcome
+		e.outcome, e.report = outcome, report
 	}
 }
 

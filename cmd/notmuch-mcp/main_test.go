@@ -373,10 +373,11 @@ func TestTrashEndToEnd(t *testing.T) {
 	cs, _ := run(t, program(t, dir, store, env), url)
 	var prepared struct {
 		ID     string
-		Emails []struct{ Account, Folder, Subject, Problem string }
+		Places []struct{ Account, Folder string }
+		Emails []struct{ Subject string }
 	}
-	call(t, cs, "prepare_trash", map[string]any{"message_ids": []string{"bill@example.com"}}, &prepared)
-	if len(prepared.Emails) != 1 || prepared.Emails[0] != (struct{ Account, Folder, Subject, Problem string }{"account", "Bills", "bill", ""}) {
+	call(t, cs, "prepare_trash", map[string]any{"query": `subject:"/^bill$/"`, "folder": "Bills"}, &prepared)
+	if len(prepared.Places) != 1 || prepared.Places[0] != (struct{ Account, Folder string }{"account", "Bills"}) || len(prepared.Emails) != 1 || prepared.Emails[0].Subject != "bill" {
 		t.Fatalf("%+v", prepared)
 	}
 	if got := imap.Subjects("Bills"); got != "bill" {

@@ -403,7 +403,7 @@ func TestTrashConfiguration(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !c.Trash || !c.Read || c.Send || len(c.Accounts) != 2 || c.IMAPTimeout != time.Minute || c.MaxTrashPerRequest != 50 || c.MaxTrashPerHour != 200 {
+	if !c.Trash || !c.Read || c.Send || len(c.Accounts) != 2 || c.IMAPTimeout != time.Minute || c.MaxTrashPerRequest != 1000 || c.MaxTrashPerHour != 5000 {
 		t.Errorf("%+v", c)
 	}
 	if a := c.Accounts[1]; a.Name != "two" || a.Host != "imap.example.com" || a.Port != 993 || !a.ImplicitTLS || a.RootCAs != nil ||

@@ -33,6 +33,7 @@ const readInstructions = "Searches and reads the user's email, without changing 
 
 const searchDescription = "Search the user's email and list the matching conversations, newest first. It changes nothing. " +
 	"The query uses the notmuch syntax. Examples: from:ana@example.com; to:bob@example.com; subject:invoice; subject:\"monthly report\"; " +
+	"subject:\"/[(]PR #[0-9]+[)]/\" (a regular expression, for an exact match); " +
 	"date:2026-01-01..2026-01-31; date:1week..; tag:unread; budget report (messages with both words); \"annual budget\" (the exact phrase); " +
 	"from:ana and (tag:inbox or date:today) and not tag:spam; * (everything). Write not tag:x, because -tag:x does not work. " +
 	"For more results, call it again with the same query and the next_cursor of the answer. " + untrusted

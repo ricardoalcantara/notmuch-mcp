@@ -363,8 +363,8 @@ func (l *loader) endpoint(where, protocol string, e endpoint) (implicitTLS bool,
 
 func (l *loader) trash(c *Config, because string) {
 	c.IMAPTimeout = time.Duration(l.number("IMAP_TIMEOUT_SECONDS", 60, 1, 600)) * time.Second
-	c.MaxTrashPerRequest = l.number("MAX_TRASH_PER_REQUEST", 50, 1, 500)
-	c.MaxTrashPerHour = l.number("MAX_TRASH_PER_HOUR", 200, 1, 10000)
+	c.MaxTrashPerRequest = l.number("MAX_TRASH_PER_REQUEST", 1000, 1, 5000)
+	c.MaxTrashPerHour = l.number("MAX_TRASH_PER_HOUR", 5000, 1, 50000)
 	if c.MaxTrashPerRequest > c.MaxTrashPerHour {
 		l.fail("MAX_TRASH_PER_REQUEST must not be larger than MAX_TRASH_PER_HOUR")
 	}

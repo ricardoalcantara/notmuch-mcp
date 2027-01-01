@@ -17,6 +17,7 @@ var ErrNotFound = errors.New("notmuch: not found")
 type Message struct {
 	ID        string            `json:"id"`
 	Timestamp int64             `json:"timestamp"`
+	Files     []string          `json:"filename"`
 	Headers   map[string]string `json:"headers"`
 	Body      []Part            `json:"body"`
 }
@@ -91,15 +92,9 @@ func (c *Client) ShowMessage(ctx context.Context, msgID string) (*Message, error
 	if err != nil {
 		return nil, err
 	}
-	var threads []json.RawMessage
-	if err := json.Unmarshal(out, &threads); err != nil {
-		return nil, fmt.Errorf("notmuch show: bad JSON: %w", err)
-	}
-	var msgs []*Message
-	for _, th := range threads {
-		if err := flatten(th, &msgs); err != nil {
-			return nil, err
-		}
+	msgs, err := messages(out)
+	if err != nil {
+		return nil, err
 	}
 	for _, m := range msgs {
 		if m.ID == msgID {
@@ -127,6 +122,99 @@ func (c *Client) Files(ctx context.Context, msgID string) ([]string, error) {
 		return nil, ErrNotFound
 	}
 	return files, nil
+}
+
+// Matching lists the messages that match a query, and not their whole threads,
+// from the newest to the oldest. Unlike a search, it needs a query.
+func (c *Client) Matching(ctx context.Context, q string) ([]string, error) {
+	if strings.TrimSpace(q) == "" {
+		return nil, fmt.Errorf("%w: it is empty", ErrBadQuery)
+	}
+	q, err := NormalizeQuery(q)
+	if err != nil {
+		return nil, err
+	}
+	out, err := c.R.Run(ctx, Args("search", []string{"--format=json", "--output=messages", "--sort=newest-first"}, q))
+	if err != nil {
+		return nil, err
+	}
+	var ids []string
+	if err := json.Unmarshal(out, &ids); err != nil {
+		return nil, fmt.Errorf("notmuch search: bad JSON: %w", err)
+	}
+	return ids, nil
+}
+
+// Summary is what the index knows about a message.
+type Summary struct {
+	Files   []string          // as in Client.Files
+	Headers map[string]string // decoded, of one of the files; nil if it is gone
+}
+
+const (
+	maxSummaries = 200
+	// The system limits one argument to 128 KiB.
+	maxSummaryQuery = 100_000
+)
+
+// Summaries returns the files and the headers of many messages at once. The
+// ones that the index does not have, or whose id is not valid, are left out.
+func (c *Client) Summaries(ctx context.Context, ids []string) (map[string]Summary, error) {
+	out := make(map[string]Summary, len(ids))
+	ids = slices.DeleteFunc(slices.Clone(ids), func(id string) bool { return !ValidMsgID(id) })
+	for len(ids) > 0 {
+		n, size := 0, 0
+		for n < len(ids) && n < maxSummaries {
+			if size += len(QuoteTerm("id", ids[n])) + len(" or "); n > 0 && size > maxSummaryQuery {
+				break
+			}
+			n++
+		}
+		if err := c.summarize(ctx, ids[:n], out); err != nil {
+			return nil, err
+		}
+		ids = ids[n:]
+	}
+	return out, nil
+}
+
+func (c *Client) summarize(ctx context.Context, ids []string, out map[string]Summary) error {
+	terms := make([]string, len(ids))
+	for i, id := range ids {
+		terms[i] = QuoteTerm("id", id)
+	}
+	printed, err := c.R.Run(ctx, Args("show", []string{"--format=json", "--body=false", "--entire-thread=false", "--exclude=false", "--decrypt=false"},
+		strings.Join(terms, " or ")))
+	if errors.Is(err, ErrFileGone) {
+		// One missing file spoils the answer about all of them. Halves find it.
+		if len(ids) > 1 {
+			half := len(ids) / 2
+			if err := c.summarize(ctx, ids[:half], out); err != nil {
+				return err
+			}
+			return c.summarize(ctx, ids[half:], out)
+		}
+		files, err := c.Files(ctx, ids[0])
+		if err == nil {
+			out[ids[0]] = Summary{Files: files}
+		} else if !errors.Is(err, ErrNotFound) {
+			return err
+		}
+		return nil
+	} else if err != nil {
+		return err
+	}
+	msgs, err := messages(printed)
+	if err != nil {
+		return err
+	}
+	for _, m := range msgs {
+		if len(m.Files) == 0 {
+			return fmt.Errorf("notmuch show: message without a file")
+		}
+		out[m.ID] = Summary{m.Files, m.Headers}
+	}
+	return nil
 }
 
 // copyArgs selects one of the Files of a message, counting from 1.
@@ -165,6 +253,21 @@ func (c *Client) RawHeader(ctx context.Context, msgID string, number int) ([]byt
 		}
 	}
 	return bytes.Clone(out[:end]), nil
+}
+
+// messages reads the output of show.
+func messages(out []byte) ([]*Message, error) {
+	var threads []json.RawMessage
+	if err := json.Unmarshal(out, &threads); err != nil {
+		return nil, fmt.Errorf("notmuch show: bad JSON: %w", err)
+	}
+	var msgs []*Message
+	for _, th := range threads {
+		if err := flatten(th, &msgs); err != nil {
+			return nil, err
+		}
+	}
+	return msgs, nil
 }
 
 // flatten walks a notmuch thread tree: a list of [message, [replies...]] pairs.

@@ -120,18 +120,18 @@ func New(cfg *config.Config, version string, log *slog.Logger) *Server {
 	}
 	now := func() time.Time { return s.now() }
 	if cfg.Trash {
-		lists := func(perHour int) *draft.Store[trashList] {
+		lists := func(perRequest, perHour int) *draft.Store[trashList] {
 			return draft.New[trashList](draft.Options{
 				TTL:             draftTTL,
 				MaxPerHour:      perHour,
 				MaxPending:      maxPendingTrash,
-				MaxPendingBytes: maxPendingTrashBytes,
+				MaxPendingBytes: maxPendingTrashBytes + pendingFullLists*trashItemBytes*perRequest,
 				Now:             now,
 			})
 		}
-		s.trash = lists(cfg.MaxTrashPerHour)
+		s.trash = lists(cfg.MaxTrashPerRequest, cfg.MaxTrashPerHour)
 		if cfg.Delete {
-			s.erasing = lists(cfg.MaxDeletePerHour)
+			s.erasing = lists(cfg.MaxDeletePerRequest, cfg.MaxDeletePerHour)
 		}
 		s.movers = map[string]*trash.Mover{}
 		for _, a := range cfg.Accounts {
@@ -304,7 +304,7 @@ func (s *Server) send(ctx context.Context, _ *mcp.CallToolRequest, in sendInput)
 	if in.From != m.From && in.From != m.Preview.From {
 		// Whoever confirmed this call saw another sender, so what they approved
 		// is not this email. The id is spent to require a new approval.
-		s.drafts.Finish(in.ID, string(smtpclient.NotSent))
+		s.drafts.Finish(in.ID, string(smtpclient.NotSent), nil)
 		s.log.Warn("send refused", "id", shortID(in.ID), "reason", "another sender")
 		return notAccepted(sendOutput{Status: string(smtpclient.NotSent), Detail: "Not sent: from is not the sender in the preview of this email. " +
 			"The id cannot be used again. Tell the user, and ask which account to send from. To send the email, prepare it again and ask for a new approval."})
@@ -315,7 +315,7 @@ func (s *Server) send(ctx context.Context, _ *mcp.CallToolRequest, in sendInput)
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), maxSendTime)
 	defer cancel()
 	r := m.from.smtp.Send(ctx, m.Message)
-	s.drafts.Finish(in.ID, string(r.Status))
+	s.drafts.Finish(in.ID, string(r.Status), nil)
 	s.log.Info("send finished", "id", shortID(in.ID), "status", string(r.Status), "smtp_code", r.Code)
 
 	out := sendOutput{Status: string(r.Status), Detail: r.Detail}

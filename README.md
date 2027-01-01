@@ -7,12 +7,14 @@ Reading and sending are independent: configure either one or both. The trash is 
 - **Reading never changes anything.** The server only runs `notmuch search`, `show` and `count`, and works with the mail and the index mounted read-only.
 - **Synchronizing is only a request.** `sync_mail` leaves a file for the host, which runs the synchronization that it already has. The server cannot run it, and the agent cannot choose anything about it.
 - **Sending takes two steps**, so that a person sees every email first: `prepare_email` returns a complete preview with an id, and `send_email` takes that id and the sender, and sends exactly what was previewed.
-- **Removing also takes two steps.** `prepare_trash` lists the emails with an id, and `trash_email` takes only that id and moves exactly those emails to the trash of their account. The local mail stays mounted read-only.
+- **Removing also takes two steps.** `prepare_trash` lists the emails that match a search, or that were chosen one by one, with an id. `trash_email` takes that id and moves exactly those emails to the trash of their account. The local mail stays mounted read-only.
 - **Permanent deletion is separate, and off by default.** It has its own tools, `prepare_delete` and `delete_email`, its own ids and its own limits. An id that was approved for the trash cannot delete anything for good.
 
 ## Before you use it
 
 **The server cannot verify that a person approved an email.** It guarantees that what is sent, moved or deleted is what was previewed, but the agent calls both tools, and the server only sees the calls. The tool descriptions tell the agent to wait for explicit approval, but a description is not a control. For a real guarantee, configure your MCP client to **ask for confirmation on every `send_email`, `trash_email` and `delete_email` call**, and never add those tools to an "always allow" list.
+
+One approved list can move many emails to the trash: up to `MAX_TRASH_PER_REQUEST`, which is 1000 unless you change it. The tools tell the agent to show the total, the folders and the list, and that the user may accept a sample of a long list. Use a smaller limit if you want every list to be short enough to read whole.
 
 **That confirmation must show the arguments of the call.** `send_email` takes the sender address for this reason: it lets the person who confirms see which account the email leaves from, even if the agent chose the wrong one or did not show the preview. If the client hides the arguments, only the preview shows it.
 
@@ -99,14 +101,37 @@ The server makes a single attempt and never retries. A used id stays used, whate
 
 | Argument | |
 |---|---|
-| `message_ids` | The `message_id` of each message, as returned by `read_thread`. |
+| `query` | Every email that matches this search, in the syntax of `search_email`, from the newest to the oldest. |
+| `message_ids` | Instead of a query: the `message_id` of each message, as returned by `read_thread`. |
 | `account`, `folder` | Optional: only the copies in this account or folder. |
+| `id`, `cursor` | To see the other pages of a list that is already prepared. They never change it. |
 
-A message can have copies in several folders and accounts, and two different emails can even have the same Message-ID. The answer lists every copy with its account, folder, sender, date and subject, plus an `id` and `expires_at`. A copy that cannot be moved has a `problem` with the reason, and is not covered by the id. It moves nothing and does not connect to any mail server.
+A query chooses single emails, and not the rest of their conversations. Words match loosely: `subject:PR` also finds "PR run failed". For an exact match, notmuch takes a regular expression between slashes, inside quotes:
+
+```
+from:bot@example.com and subject:"/[(]PR #[0-9]+[)]/"
+```
+
+This finds "Fix login (PR #123)" and not "PR run failed". Add the sender, because anyone can write any subject.
+
+The answer has:
+
+| Field | Meaning |
+|---|---|
+| `id`, `expires_at` | For `trash_email`. The id covers exactly this list, and no email that arrives later. |
+| `to_move`, `places` | How many copies would be moved, and how many of them are in each folder. |
+| `emails`, `next_cursor` | The date, sender and subject of up to 100 copies. The account and the folder are there if the list has more than one place. |
+| `left_out` | Copies that cannot be moved, by reason, with some examples. The id does not cover them. |
+| `not_examined` | Older emails that match the query and did not fit in `MAX_TRASH_PER_REQUEST`. |
+| `elsewhere` | Emails that match the query and have no copy in the chosen `account` and `folder`. They stay. |
+
+A message can have copies in several folders and accounts, and two different emails can even have the same Message-ID. Every copy is listed and moved, **including the ones in folders that the query does not name**: to move only the ones in a folder, use `folder`. If the copies of a message have different headers, a query leaves that message out, because it may have found only one of them; `message_ids` shows each one.
+
+It moves nothing and does not connect to any mail server.
 
 ### `trash_email`
 
-Takes only the `id` of a prepared list. The id works once and expires after 30 minutes. Each email has its own result:
+Takes the `id` of a prepared list. The id works once and expires after 30 minutes. The answer has the number of emails with each result, and lists only the `problems`, by reason:
 
 | Result | Meaning |
 |---|---|
@@ -116,11 +141,13 @@ Takes only the `id` of a prepared list. The id works once and expires after 30 m
 
 Before it moves an email, the server finds it in its folder and compares its Message-ID, sender, subject and date with those of the approved copy. If anything is different, or if it cannot tell two emails apart, it does not move it. It makes a single attempt and never retries.
 
+Emails are moved one by one, and some providers take more than a second for each: hundreds of emails take many minutes. After an hour, the ones that were not tried stay where they are. Your MCP client may stop waiting before the end. The move goes on, and calling `trash_email` again with the same `id` gives the result for some hours, without moving anything. The result is lost if the server restarts. With more than 100 problems, `next_cursor` gives the next page when it is passed as `cursor` with the same `id`.
+
 A moved email can still appear in searches until the next synchronization updates the local copy.
 
 ### `prepare_delete`
 
-Exists only with `ALLOW_PERMANENT_DELETE=true`. It takes `message_ids` and an optional `account`, and answers like `prepare_trash`, with a warning that there is no way back.
+Exists only with `ALLOW_PERMANENT_DELETE=true`. It takes `message_ids` and an optional `account`, and lists every copy in full, with a warning that there is no way back. It does not take a query: each email has to be chosen by its id.
 
 It always lists the copies of all the folders of an account, and has no `folder` argument: with providers that show labels as folders, two copies can be the same email, and deleting one would delete the other. For the same reason, if one copy has a problem, the other copies of that message in the same account are left out too.
 
@@ -218,8 +245,8 @@ The SMTP certificate is always verified: turning off the host name check still r
 |---|---|---|
 | `IMAP_ACCOUNTS_FILE` | none | JSON file with the accounts. See [`imap-accounts.example.json`](imap-accounts.example.json). |
 | `IMAP_TIMEOUT_SECONDS` | `60` | For each network operation. |
-| `MAX_TRASH_PER_REQUEST` | `50` | Emails in one list. Each copy counts. A much larger list may also need a larger `NOTMUCH_TIMEOUT_SECONDS`. |
-| `MAX_TRASH_PER_HOUR` | `200` | Attempts in any 60 minutes, whatever their result. |
+| `MAX_TRASH_PER_REQUEST` | `1000` | Emails in one list, up to 5000. Each copy counts. A large list on a slow machine may also need a larger `NOTMUCH_TIMEOUT_SECONDS`. |
+| `MAX_TRASH_PER_HOUR` | `5000` | Attempts in any 60 minutes, whatever their result. |
 
 The file has a list named `accounts`, with these settings for each one. An unknown setting is an error.
 

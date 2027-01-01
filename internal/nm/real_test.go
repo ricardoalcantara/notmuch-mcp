@@ -324,3 +324,100 @@ func TestRealCopies(t *testing.T) {
 		t.Errorf("unknown id: %v", err)
 	}
 }
+
+// A query chooses messages, and not the rest of their threads.
+func TestRealMatching(t *testing.T) {
+	s := nmtest.New(t)
+	for i, m := range []nmtest.Mail{
+		{ID: "pr@example.com", Subject: "[a/b] Fix login (PR #123)"},
+		{ID: "encoded@example.com", Subject: "=?utf-8?q?Corre=C3=A7=C3=A3o_=28PR_=238=29?="},
+		{ID: "reply@example.com", Subject: "Re: [a/b] Fix login (PR #123)", ReplyTo: "pr@example.com"},
+		{ID: "failed@example.com", Subject: "[a/b] PR run failed: CI", ReplyTo: "pr@example.com"},
+		{ID: "bare@example.com", Subject: "[a/b] about PR #9"},
+		{ID: "issue@example.com", Subject: "[a/b] Crash (Issue #7)"},
+		{ID: "alert@example.com", Subject: "[a/b] Security alert"},
+	} {
+		m.Date = nmtest.Epoch.Add(time.Duration(i) * time.Minute)
+		s.Write(m)
+	}
+	s.Index()
+	c := realClient(s)
+	for q, want := range map[string]string{
+		`subject:"/[(]PR #[0-9]+[)]/"`:                           "reply@example.com encoded@example.com pr@example.com",
+		`from:ana@example.com and subject:"/[(]PR #[0-9]+[)]$/"`: "reply@example.com encoded@example.com pr@example.com",
+		`subject:"/[(]PR #[0-9]+[)]/" and not subject:"/^Re:/"`:  "encoded@example.com pr@example.com",
+		`from:nobody@example.com`:                                "",
+		`--output=files`:                                         "",
+	} {
+		got, err := c.Matching(context.Background(), q)
+		if err != nil || strings.Join(got, " ") != want {
+			t.Errorf("%s: %q, %v", q, got, err)
+		}
+	}
+	for _, q := range []string{"", "  ", "a\nb", `subject:"/[/"`, `subject:"`} {
+		if got, err := c.Matching(context.Background(), q); !errors.Is(err, ErrBadQuery) {
+			t.Errorf("%q: %q, %v", q, got, err)
+		}
+	}
+}
+
+func TestRealSummaries(t *testing.T) {
+	s := nmtest.New(t)
+	s.Configure("spam")
+	var ids []string
+	var gone []string
+	for i := range 2*maxSummaries + 30 {
+		id := fmt.Sprintf("%d\"q@example.com", i)
+		path := s.Write(nmtest.Mail{ID: id, Subject: fmt.Sprintf("n %d", i), Date: nmtest.Epoch})
+		if i%150 == 7 {
+			gone = append(gone, path)
+		}
+		ids = append(ids, id)
+	}
+	second := s.AddTo("other", "From: eve@example.com\nSubject: other\nMessage-ID: <0\"q@example.com>\n\nx\n")
+	s.Index()
+	s.Run("tag", "+spam", "--", "subject:5")
+	for _, path := range gone {
+		os.Remove(path)
+	}
+	c := realClient(s)
+	got, err := c.Summaries(context.Background(), append([]string{"none@example.com"}, ids...))
+	if err != nil || len(got) != len(ids) {
+		t.Fatalf("%d of %d, %v", len(got), len(ids), err)
+	}
+	for i, id := range ids {
+		files, err := c.Files(context.Background(), id)
+		if err != nil || !slices.Equal(files, got[id].Files) {
+			t.Fatalf("%s: %q, %q, %v", id, got[id].Files, files, err)
+		}
+		if h := got[id].Headers; i%150 == 7 && h != nil || i%150 != 7 && i > 0 && h["Subject"] != fmt.Sprintf("n %d", i) {
+			t.Errorf("%s: %v", id, h)
+		}
+	}
+	if !slices.Contains(got[ids[0]].Files, second) {
+		t.Errorf("copies: %q", got[ids[0]].Files)
+	}
+	if got, err := c.Summaries(context.Background(), []string{"a\nb"}); err != nil || len(got) != 0 {
+		t.Errorf("bad id: %v, %v", got, err)
+	}
+}
+
+// Ids may be long, and a command line has a limit. notmuch replaces the ones that
+// are longer than about 150 bytes.
+func TestRealLongSummaries(t *testing.T) {
+	s := nmtest.New(t)
+	var ids []string
+	for i := range 2 * maxSummaries {
+		id := fmt.Sprintf("%d-%s@example.com", i, strings.Repeat("x", 100))
+		s.Write(nmtest.Mail{ID: id, Date: nmtest.Epoch})
+		ids = append(ids, id)
+	}
+	s.Index()
+	known := len(ids)
+	for i := range 2 * maxSummaries {
+		ids = append(ids, fmt.Sprintf("%d-%s@example.com", i, strings.Repeat("y", 900)))
+	}
+	if got, err := realClient(s).Summaries(context.Background(), ids); err != nil || len(got) != known {
+		t.Errorf("%d, %v", len(got), err)
+	}
+}

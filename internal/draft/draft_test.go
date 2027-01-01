@@ -44,9 +44,38 @@ func TestTakeOnce(t *testing.T) {
 	if _, err := s.Take(id); !errors.As(err, &used) || used.Outcome != "" {
 		t.Fatalf("second take while sending: %v", err)
 	}
-	s.Finish(id, "accepted_by_server")
-	if _, err := s.Take(id); !errors.As(err, &used) || used.Outcome != "accepted_by_server" {
+	s.Finish(id, "accepted_by_server", 7)
+	if _, err := s.Take(id); !errors.As(err, &used) || used.Outcome != "accepted_by_server" || used.Report != 7 {
 		t.Fatalf("second take after sending: %v", err)
+	}
+}
+
+func TestPeek(t *testing.T) {
+	s, c := newStore(1, 10)
+	m := msg(1)
+	id, expires, err := s.Add(m, 1, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for range 3 {
+		if got, until, err := s.Peek(id); err != nil || got != m || until != expires {
+			t.Fatalf("%v, %v", until, err)
+		}
+	}
+	if _, err := s.Take(id); err != nil {
+		t.Fatalf("peeking used the id: %v", err)
+	}
+	var used *UsedError
+	if _, _, err := s.Peek(id); !errors.As(err, &used) {
+		t.Errorf("used: %v", err)
+	}
+	late := add(t, s)
+	c.t = c.t.Add(30 * time.Minute)
+	if _, _, err := s.Peek(late); !errors.Is(err, ErrExpired) {
+		t.Errorf("expired: %v", err)
+	}
+	if _, _, err := s.Peek("nope"); !errors.Is(err, ErrNotFound) {
+		t.Errorf("unknown: %v", err)
 	}
 }
 
